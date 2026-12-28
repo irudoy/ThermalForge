@@ -61,11 +61,23 @@ extension ThermalStatus {
     /// `ThermalMonitor` and the daemon's floor read the identical value; mirroring
     /// can't drift because it's the same code.
     public var safetyPeakTemp: Float {
-        func peak(_ prefixes: [String]) -> Float {
-            temperatures.filter { key, _ in prefixes.contains { key.hasPrefix($0) } }
-                .values.max() ?? 0
+        displayPeakTemp ?? 0
+    }
+
+    /// Peak CPU/GPU temperature, or nil when no CPU/GPU sensor readings are present.
+    /// Scans in-place with zero intermediate dictionary allocations (called on 10Hz ticks).
+    public var displayPeakTemp: Float? {
+        var peak: Float?
+        for (key, value) in temperatures {
+            if key.hasPrefix("TC") || key.hasPrefix("Tp") || key.hasPrefix("TG") || key.hasPrefix("Tg") {
+                if let current = peak {
+                    if value > current { peak = value }
+                } else {
+                    peak = value
+                }
+            }
         }
-        return max(peak(["TC", "Tp"]), peak(["TG", "Tg"]))
+        return peak
     }
 }
 
@@ -215,22 +227,80 @@ public final class FanControl {
         )
     }
 
+    /// True if any fan is not yet in manual mode, or (M1-M4) Ftst is not set.
+    /// Lets setAllFans/setMax skip the 500ms Ftst unlock sleep when ramping
+    /// already-unlocked fans (matching setSpeed's existing manual-mode check).
+    private func needsUnlock(count: Int) -> Bool {
+        if hasFtst {
+            let ftst = smc.readKey(SMCFanKey.forceTest)
+            guard ftst.success, let val = ftst.bytes.first, val != 0 else { return true }
+        }
+        for i in 0..<count {
+            let modeKey = SMCFanKey.key(modeKeyTemplate, fan: i)
+            let result = smc.readKey(modeKey)
+            guard result.success, let mode = result.bytes.first, mode == 1 else { return true }
+        }
+        return false
+    }
+
+    /// Write target RPMs for all `targets`. When `needsUnlock()` is false we try writing
+    /// immediately; if any fan write fails we unlock once and retry ALL targets from index 0
+    /// so no fan is left half-applied after unlock resets modes. Factored for unit testing.
+    static func writeTargetsWithUnlockRetry(
+        targets: [(fan: Int, rpm: Float)],
+        needsUnlock: () -> Bool,
+        unlock: () throws -> Void,
+        writeTarget: (Int, Float) -> Bool
+    ) throws {
+        var didUnlock = false
+        if needsUnlock() {
+            try unlock()
+            didUnlock = true
+        }
+
+        func tryWriteAll() -> String? {
+            for entry in targets {
+                if !writeTarget(entry.fan, entry.rpm) {
+                    return SMCFanKey.key(SMCFanKey.target, fan: entry.fan)
+                }
+            }
+            return nil
+        }
+
+        if let failedKey = tryWriteAll() {
+            guard !didUnlock else { throw ThermalForgeError.writeFailed(failedKey) }
+            try unlock()
+            if let retryFailedKey = tryWriteAll() {
+                throw ThermalForgeError.writeFailed(retryFailedKey)
+            }
+        }
+    }
+
     // MARK: - Set Speed
 
     /// Set all fans to maximum RPM
     public func setMax() throws {
         let count = try fanCount()
-        try unlockFans(count: count)
-
+        var targets: [(fan: Int, rpm: Float)] = []
+        targets.reserveCapacity(count)
         for i in 0..<count {
             let info = try fanInfo(i)
             let maxRPM = info.maxRPM > 0 ? info.maxRPM : 7826
+            targets.append((fan: i, rpm: maxRPM))
+        }
 
-            let targetKey = SMCFanKey.key(SMCFanKey.target, fan: i)
-            guard smc.writeKey(targetKey, bytes: floatToSMCBytes(maxRPM)) else {
-                throw ThermalForgeError.writeFailed(targetKey)
+        try Self.writeTargetsWithUnlockRetry(
+            targets: targets,
+            needsUnlock: { needsUnlock(count: count) },
+            unlock: { try unlockFans(count: count) },
+            writeTarget: { fan, rpm in
+                let targetKey = SMCFanKey.key(SMCFanKey.target, fan: fan)
+                return smc.writeKey(targetKey, bytes: floatToSMCBytes(rpm))
             }
-            log("Set fan \(i) to max (\(Int(maxRPM)) RPM)")
+        )
+
+        for entry in targets {
+            log("Set fan \(entry.fan) to max (\(Int(entry.rpm)) RPM)")
         }
     }
 
@@ -252,13 +322,19 @@ public final class FanControl {
             )
         }
 
+        var didUnlock = false
         if info.mode != "manual" {
             try unlockSingleFan(index)
+            didUnlock = true
         }
 
         let targetKey = SMCFanKey.key(SMCFanKey.target, fan: index)
-        guard smc.writeKey(targetKey, bytes: floatToSMCBytes(rpm)) else {
-            throw ThermalForgeError.writeFailed(targetKey)
+        if !smc.writeKey(targetKey, bytes: floatToSMCBytes(rpm)) {
+            guard !didUnlock else { throw ThermalForgeError.writeFailed(targetKey) }
+            try unlockSingleFan(index)
+            guard smc.writeKey(targetKey, bytes: floatToSMCBytes(rpm)) else {
+                throw ThermalForgeError.writeFailed(targetKey)
+            }
         }
         log("Set fan \(index) to \(Int(rpm)) RPM")
     }
@@ -280,13 +356,18 @@ public final class FanControl {
             )
         }
 
-        try unlockFans(count: count)
+        let targets = (0..<count).map { (fan: $0, rpm: rpm) }
+        try Self.writeTargetsWithUnlockRetry(
+            targets: targets,
+            needsUnlock: { needsUnlock(count: count) },
+            unlock: { try unlockFans(count: count) },
+            writeTarget: { fan, targetRPM in
+                let targetKey = SMCFanKey.key(SMCFanKey.target, fan: fan)
+                return smc.writeKey(targetKey, bytes: floatToSMCBytes(targetRPM))
+            }
+        )
 
         for i in 0..<count {
-            let targetKey = SMCFanKey.key(SMCFanKey.target, fan: i)
-            guard smc.writeKey(targetKey, bytes: floatToSMCBytes(rpm)) else {
-                throw ThermalForgeError.writeFailed(targetKey)
-            }
             log("Set fan \(i) to \(Int(rpm)) RPM")
         }
     }

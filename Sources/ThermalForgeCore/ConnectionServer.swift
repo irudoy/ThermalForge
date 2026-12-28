@@ -28,10 +28,13 @@ final class ConnectionServer: @unchecked Sendable {
     /// smcLock, so it's safe under the concurrent handlers here.
     private let handle: (Data) -> DaemonResponse
 
-    private let acceptQueue = DispatchQueue(label: "com.thermalforge.accept")
+    private let acceptQueue = DispatchQueue(label: "com.thermalforge.accept", autoreleaseFrequency: .workItem)
     private var acceptSource: DispatchSourceRead?
     private var activeConnections = 0   // acceptQueue-confined
     private var accepting = true        // acceptQueue-confined
+    private var stopped = false         // acceptQueue-confined
+    private var listenFDClosed = false  // acceptQueue-confined
+    private var cancelDone: DispatchGroup?  // acceptQueue-confined
     private var rejectionLog: RejectionLogLimiter   // acceptQueue-confined
     private var summaryScheduled = false            // acceptQueue-confined
     private let summaryDelay: TimeInterval
@@ -70,8 +73,12 @@ final class ConnectionServer: @unchecked Sendable {
     /// never runs for it.
     func start() {
         _ = fcntl(listenFD, F_SETFL, fcntl(listenFD, F_GETFL, 0) | O_NONBLOCK)
-        let source = DispatchSource.makeReadSource(fileDescriptor: listenFD, queue: acceptQueue)
-        source.setEventHandler { [self] in
+        let fd = listenFD
+        let group = DispatchGroup()
+        group.enter()
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
+        source.setEventHandler { [weak self] in
+            guard let self, !self.stopped else { return }
             var accepted = 0
             while activeConnections < maxConnections, accepted < maxAcceptsPerEvent {
                 let clientFD = accept(listenFD, nil, nil)
@@ -91,13 +98,46 @@ final class ConnectionServer: @unchecked Sendable {
                 source.suspend()
             }
         }
+        source.setCancelHandler { [weak self] in
+            close(fd)
+            self?.listenFDClosed = true
+            self?.acceptSource = nil
+            group.leave()
+        }
         // Assign BEFORE resume(): resume can fire the handler on acceptQueue immediately,
         // which may accept 8 and suspend; if a connection then finishes before this
         // assignment, connectionFinished() would read acceptSource as nil and never
         // resume — a permanent, timing-dependent accept stall. Assigning first also
         // establishes the happens-before so the acceptQueue reads see it.
+        cancelDone = group
         acceptSource = source
         source.resume()
+    }
+
+    /// Stop accepting new connections and wait for the read source's cancel handler
+    /// to close `listenFD` safely under libdispatch's fd-lifetime contract (including
+    /// when the source is currently suspended at `maxConnections`). Idempotent.
+    func stop() {
+        var groupToWait: DispatchGroup?
+        acceptQueue.sync {
+            guard !stopped else {
+                groupToWait = cancelDone
+                return
+            }
+            stopped = true
+            if let source = acceptSource {
+                if !accepting {
+                    accepting = true
+                    source.resume()
+                }
+                groupToWait = cancelDone
+                source.cancel()
+            } else if !listenFDClosed {
+                close(listenFD)
+                listenFDClosed = true
+            }
+        }
+        groupToWait?.wait()
     }
 
     /// Rate-limited (see RejectionLogLimiter). The first suppressed rejection arms a
@@ -116,16 +156,17 @@ final class ConnectionServer: @unchecked Sendable {
             log(line)
         } else if !summaryScheduled {
             summaryScheduled = true
-            acceptQueue.asyncAfter(deadline: .now() + summaryDelay) { [self] in
-                summaryScheduled = false
-                if let summary = rejectionLog.flush() { log(summary) }
+            acceptQueue.asyncAfter(deadline: .now() + summaryDelay) { [weak self] in
+                guard let self, !self.stopped else { return }
+                self.summaryScheduled = false
+                if let summary = self.rejectionLog.flush() { self.log(summary) }
             }
         }
     }
 
     private func connectionFinished() {
         activeConnections -= 1
-        if !accepting, activeConnections < maxConnections {
+        if !stopped, !accepting, activeConnections < maxConnections {
             accepting = true
             acceptSource?.resume()
         }
@@ -142,18 +183,19 @@ final class ConnectionServer: @unchecked Sendable {
         var on: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
         _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK)
-        let q = DispatchQueue(label: "com.thermalforge.conn")
-        let io = DispatchIO(type: .stream, fileDescriptor: fd, queue: q) { [self] _ in
+        let q = DispatchQueue(label: "com.thermalforge.conn", autoreleaseFrequency: .workItem)
+        let io = DispatchIO(type: .stream, fileDescriptor: fd, queue: q) { [weak self] _ in
             close(fd)
-            acceptQueue.async { self.connectionFinished() }
+            self?.acceptQueue.async { self?.connectionFinished() }
         }
 
-        let headerTimeout = DispatchWorkItem { io.close(flags: .stop) }
-        q.asyncAfter(deadline: .now() + headerDeadline, execute: headerTimeout)
+        // DispatchSourceTimer cancels and releases immediately when the request completes,
+        // unlike asyncAfter(DispatchWorkItem) which retains the queue + DispatchIO until deadline.
+        let headerTimeout = makeDeadlineTimer(queue: q, after: headerDeadline) { io.close(flags: .stop) }
 
-        readExactly(io, length: 4, queue: q) { [self] header in
+        readExactly(io, length: 4, queue: q) { [weak self] header in
             headerTimeout.cancel()
-            guard let header else { io.close(flags: .stop); return }
+            guard let self, let header else { io.close(flags: .stop); return }
 
             // The full-request deadline bounds everything from here THROUGH the final
             // write. It is cancelled only in `finish`, AFTER the write completes — so a
@@ -161,8 +203,7 @@ final class ConnectionServer: @unchecked Sendable {
             // connection (and leak its slot): the deadline force-closes it. Every
             // terminal path routes through `finish`, so io is closed exactly once and
             // the DispatchIO cleanup handler runs connectionFinished exactly once.
-            let fullTimeout = DispatchWorkItem { io.close(flags: .stop) }
-            q.asyncAfter(deadline: .now() + requestDeadline, execute: fullTimeout)
+            let fullTimeout = makeDeadlineTimer(queue: q, after: requestDeadline) { io.close(flags: .stop) }
             let finish = { fullTimeout.cancel(); io.close(flags: .stop) }
 
             switch DaemonProtocol.classifyHeader(header, max: DaemonProtocol.maxRequestBytes) {
@@ -177,15 +218,27 @@ final class ConnectionServer: @unchecked Sendable {
                 writeResponse(io, .failure(.usage, "request exceeds \(DaemonProtocol.maxRequestBytes) bytes"),
                               queue: q, completion: finish)
             case .length(let len):
-                readExactly(io, length: len, queue: q) { [self] body in
-                    guard let body else { finish(); return }
+                readExactly(io, length: len, queue: q) { [weak self] body in
+                    guard let self, let body else { finish(); return }
                     autoreleasepool {   // v0.1.10 hygiene, now per request
-                        let response = handle(Data(body))
-                        writeResponse(io, response, queue: q, completion: finish)
+                        let response = self.handle(Data(body))
+                        self.writeResponse(io, response, queue: q, completion: finish)
                     }
                 }
             }
         }
+    }
+
+    private func makeDeadlineTimer(queue: DispatchQueue, after seconds: TimeInterval,
+                                   handler: @escaping () -> Void) -> DispatchSourceTimer {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + seconds, repeating: .never)
+        timer.setEventHandler {
+            timer.cancel()
+            handler()
+        }
+        timer.resume()
+        return timer
     }
 
     /// Read exactly `length` bytes via DispatchIO; nil on EOF/error/short read.

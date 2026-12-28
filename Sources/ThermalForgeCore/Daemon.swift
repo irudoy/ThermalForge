@@ -455,6 +455,15 @@ public final class DaemonServer {
     private var connectionServer: ConnectionServer?
     /// SIGTERM handler (#31), created in run(); kept so the source isn't released.
     private var terminationSource: DispatchSourceSignal?
+    /// Dedicated timers replacing blocking while-true Thread.sleep loops so GCD
+    /// worker threads stay free and autorelease pools drain on every firing.
+    private let backgroundQueue = DispatchQueue(
+        label: "com.thermalforge.daemon.timers",
+        qos: .utility,
+        autoreleaseFrequency: .workItem
+    )
+    private var watchdogTimer: DispatchSourceTimer?
+    private var thermalFloorTimer: DispatchSourceTimer?
 
     public init(fanControl: FanControl, ownerUID: uid_t,
                 sampleMaxTemp: (() -> Float?)? = nil) throws {
@@ -572,8 +581,9 @@ public final class DaemonServer {
         // Every accepted connection is checked against the peer's kernel credentials
         // (root or ownerUID only), a second layer behind the socket's 0600 permissions.
         let server = ConnectionServer(listenFD: socketFD,
-                                      authorizer: PeerAuthorizer(ownerUID: ownerUID)) { [self] body in
-            processFrame(body)
+                                      authorizer: PeerAuthorizer(ownerUID: ownerUID)) { [weak self] body in
+            guard let self else { return .failure(.internal, "daemon stopping") }
+            return self.processFrame(body)
         }
         server.start()
         connectionServer = server
@@ -606,7 +616,7 @@ public final class DaemonServer {
     private func installTerminationHandler() {
         signal(SIGTERM, SIG_IGN)
         let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global(qos: .userInitiated))
-        source.setEventHandler { [self] in releaseFansAndExit() }
+        source.setEventHandler { [weak self] in self?.releaseFansAndExit() }
         source.resume()
         terminationSource = source
     }
@@ -632,60 +642,59 @@ public final class DaemonServer {
     // MARK: - Heartbeat Watchdog
 
     private func startHeartbeatWatchdog() {
-        DispatchQueue.global(qos: .utility).async { [self] in
-            while true {
-                Thread.sleep(forTimeInterval: 5)
-
-                stateLock.lock()
-                let current = hold
-                stateLock.unlock()
-
-                // ONLY a supervised hold is reverted — that's the app's crash
-                // protection: the app set fans manually and stopped checking in,
-                // so hand control back to macOS. An unsupervised CLI hold is
-                // never touched here (the user asked for it; it persists until
-                // CLI `auto` or the menu bar Default clears it). This is the
-                // v0.1.5 fix: the app's heartbeat can no longer drag a CLI hold
-                // into the supervised branch.
-                guard case .supervised(_, let lastBeat) = current,
-                      HeartbeatWatchdog.revertsHold(lastBeat: lastBeat, now: Date()) else { continue }
-
-                // The revert happens even while the thermal floor holds fans at max:
-                // Apple's auto control is the safe default on a hot machine too. The
-                // floor exists to correct a ThermalForge hold pinning fans low; once
-                // the dead app's hold is gone there is nothing of ours to correct, so
-                // the suspension is cleared with it (below).
-
-                // Only the revert path allocates anything autoreleasable (logging +
-                // error interpolation), and it never returns from this loop, so pool
-                // it. The sleep/guard/continue stay outside — a steady tick allocates
-                // nothing autoreleasable (Date is a value type).
-                autoreleasepool {
-                    DaemonLog.notice("ThermalForge daemon: heartbeat timeout; resetting fans to auto")
-                    smcLock.lock()
-                    let resetSucceeded: Bool
-                    do {
-                        try fanControl.resetAuto()
-                        resetSucceeded = true
-                    } catch {
-                        DaemonLog.error("ThermalForge daemon: watchdog reset failed: \(error), will retry")
-                        resetSucceeded = false
-                    }
-                    smcLock.unlock()
-
-                    // Clear only if the reset worked AND the same supervised hold is
-                    // still current — a new command may have arrived meanwhile. Apple
-                    // now has the fans, so any floor override ends with the hold.
-                    if resetSucceeded {
-                        stateLock.lock()
-                        if case .supervised(_, let beat) = hold, beat == lastBeat {
-                            hold = .none
-                            safetySuspended = false
-                        }
-                        stateLock.unlock()
-                    }
-                }
+        let timer = DispatchSource.makeTimerSource(queue: backgroundQueue)
+        timer.schedule(deadline: .now() + 5, repeating: 5, leeway: .milliseconds(500))
+        timer.setEventHandler { [weak self] in
+            autoreleasepool {
+                self?.watchdogTick()
             }
+        }
+        watchdogTimer = timer
+        timer.resume()
+    }
+
+    private func watchdogTick() {
+        stateLock.lock()
+        let current = hold
+        stateLock.unlock()
+
+        // ONLY a supervised hold is reverted — that's the app's crash
+        // protection: the app set fans manually and stopped checking in,
+        // so hand control back to macOS. An unsupervised CLI hold is
+        // never touched here (the user asked for it; it persists until
+        // CLI `auto` or the menu bar Default clears it). This is the
+        // v0.1.5 fix: the app's heartbeat can no longer drag a CLI hold
+        // into the supervised branch.
+        guard case .supervised(_, let lastBeat) = current,
+              HeartbeatWatchdog.revertsHold(lastBeat: lastBeat, now: Date()) else { return }
+
+        // The revert happens even while the thermal floor holds fans at max:
+        // Apple's auto control is the safe default on a hot machine too. The
+        // floor exists to correct a ThermalForge hold pinning fans low; once
+        // the dead app's hold is gone there is nothing of ours to correct, so
+        // the suspension is cleared with it (below).
+        DaemonLog.notice("ThermalForge daemon: heartbeat timeout; resetting fans to auto")
+        smcLock.lock()
+        let resetSucceeded: Bool
+        do {
+            try fanControl.resetAuto()
+            resetSucceeded = true
+        } catch {
+            DaemonLog.error("ThermalForge daemon: watchdog reset failed: \(error), will retry")
+            resetSucceeded = false
+        }
+        smcLock.unlock()
+
+        // Clear only if the reset worked AND the same supervised hold is
+        // still current — a new command may have arrived meanwhile. Apple
+        // now has the fans, so any floor override ends with the hold.
+        if resetSucceeded {
+            stateLock.lock()
+            if case .supervised(_, let beat) = hold, beat == lastBeat {
+                hold = .none
+                safetySuspended = false
+            }
+            stateLock.unlock()
         }
     }
 
@@ -747,12 +756,13 @@ public final class DaemonServer {
     private static let thermalCadence: TimeInterval = 1.0
 
     private func startThermalFloor() {
-        DispatchQueue.global(qos: .utility).async { [self] in
-            while true {
-                Thread.sleep(forTimeInterval: Self.thermalCadence)
-                autoreleasepool { thermalTick() }
-            }
+        let timer = DispatchSource.makeTimerSource(queue: backgroundQueue)
+        timer.schedule(deadline: .now() + Self.thermalCadence, repeating: Self.thermalCadence, leeway: .milliseconds(100))
+        timer.setEventHandler { [weak self] in
+            autoreleasepool { self?.thermalTick() }
         }
+        thermalFloorTimer = timer
+        timer.resume()
     }
 
     /// Peak CPU/GPU temperature. Production path reads each safety key under smcLock
@@ -906,7 +916,14 @@ public final class DaemonServer {
         let response = process(request)
         smcLock.unlock()
         // Verb + outcome only — never raw client bytes.
-        DaemonLog.notice("ThermalForge daemon: verb=\(request.verb.rawValue) outcome=\(response.ok ? "ok" : (response.error?.rawValue ?? "error"))")
+        // Routine read-only/poll verbs (heartbeat, version, state) that succeed go to
+        // debug level so unified-log persistence doesn't write ~50k disk entries/day.
+        let line = "ThermalForge daemon: verb=\(request.verb.rawValue) outcome=\(response.ok ? "ok" : (response.error?.rawValue ?? "error"))"
+        if response.ok && (request.verb == .heartbeat || request.verb == .version || request.verb == .state) {
+            DaemonLog.debug(line)
+        } else {
+            DaemonLog.notice(line)
+        }
         return response
     }
 
@@ -1027,7 +1044,14 @@ public final class DaemonServer {
     }
 
     deinit {
-        close(socketFD)
+        watchdogTimer?.cancel()
+        thermalFloorTimer?.cancel()
+        terminationSource?.cancel()
+        if let server = connectionServer {
+            server.stop()
+        } else {
+            close(socketFD)
+        }
         unlink(ThermalForgeDaemon.socketPath)
     }
 }

@@ -56,6 +56,7 @@ public final class ThermalLogger {
     private var sampleCount = 0
     private var running = true
     private let isoFormatter = ISO8601DateFormatter()
+    private let processSampler = ProcessCPUSampler()
 
     public var onSample: ((String) -> Void)?
 
@@ -124,6 +125,8 @@ public final class ThermalLogger {
         var sensorKeys: [String] = []
 
         let startTime = Date()
+        // Cap per-process sampling at <= 1 Hz even when logging sensors at higher rates (e.g. 10 Hz).
+        let processSampleStride = max(1, Int((1.0 / sampleInterval).rounded()))
 
         while running {
             // Check duration
@@ -131,60 +134,72 @@ public final class ThermalLogger {
                 break
             }
 
-            let timestamp = isoFormatter.string(from: Date())
+            let iterStartNs = DispatchTime.now().uptimeNanoseconds
 
-            // Read thermal status
-            guard let status = try? fanControl.status() else {
-                Thread.sleep(forTimeInterval: sampleInterval)
-                continue
-            }
+            let sampled: Bool = autoreleasepool {
+                let timestamp = FastTimestamp.iso8601UTC()
 
-            // First sample: write header
-            if !headerWritten {
-                sensorKeys = status.temperatures.keys.sorted()
-                metadata.sensorKeys = sensorKeys
+                // Read thermal status
+                guard let status = try? fanControl.status() else {
+                    return false
+                }
 
-                var header = "timestamp"
-                for i in 0..<status.fans.count {
-                    header += ",fan\(i)_rpm,fan\(i)_target,fan\(i)_mode"
+                // First sample: write header
+                if !headerWritten {
+                    sensorKeys = status.temperatures.keys.sorted()
+                    metadata.sensorKeys = sensorKeys
+
+                    var header = "timestamp"
+                    for i in 0..<status.fans.count {
+                        header += ",fan\(i)_rpm,fan\(i)_target,fan\(i)_mode"
+                    }
+                    for key in sensorKeys {
+                        header += ",\(key)"
+                    }
+                    write(to: csvHandle, header + "\n")
+                    headerWritten = true
+                }
+
+                // Build CSV row
+                var row = timestamp
+                for fan in status.fans {
+                    row += ",\(fan.actualRPM),\(fan.targetRPM),\(fan.mode)"
                 }
                 for key in sensorKeys {
-                    header += ",\(key)"
+                    if let temp = status.temperatures[key] {
+                        row += ",\(String(format: "%.1f", temp))"
+                    } else {
+                        row += ","
+                    }
                 }
-                write(to: csvHandle, header + "\n")
-                headerWritten = true
-            }
+                write(to: csvHandle, row + "\n")
 
-            // Build CSV row
-            var row = timestamp
-            for fan in status.fans {
-                row += ",\(fan.actualRPM),\(fan.targetRPM),\(fan.mode)"
-            }
-            for key in sensorKeys {
-                if let temp = status.temperatures[key] {
-                    row += ",\(String(format: "%.1f", temp))"
-                } else {
-                    row += ","
+                // Process snapshot (real Mach CPU deltas via ProcessCPUSampler, capped at <= 1 Hz)
+                if sampleCount % processSampleStride == 0 {
+                    let procs = processSampler.sample(limit: 5, minPercent: 0.5)
+                    for proc in procs {
+                        write(to: procHandle, "\(timestamp),\(proc.pid),\(proc.name),\(String(format: "%.1f", proc.cpuPercent))\n")
+                    }
                 }
+
+                sampleCount += 1
+
+                // Callback
+                var cpuTemp: Float = 0
+                for (key, value) in status.temperatures where key.hasPrefix("TC") || key.hasPrefix("Tp") {
+                    if value > cpuTemp { cpuTemp = value }
+                }
+                let fan0 = status.fans.first.map { $0.actualRPM } ?? 0
+                onSample?("[\(timestamp)] CPU: \(String(format: "%.0f", cpuTemp))°C  Fan: \(fan0) RPM  Samples: \(sampleCount)")
+                return true
             }
-            write(to: csvHandle, row + "\n")
 
-            // Process snapshot
-            let procs = topProcesses(limit: 5)
-            for proc in procs {
-                write(to: procHandle, "\(timestamp),\(proc.pid),\(proc.name),\(String(format: "%.1f", proc.cpuPct))\n")
+            _ = sampled
+            let elapsedSec = Double(DispatchTime.now().uptimeNanoseconds &- iterStartNs) / 1_000_000_000.0
+            let remaining = sampleInterval - elapsedSec
+            if remaining > 0 {
+                Thread.sleep(forTimeInterval: remaining)
             }
-
-            sampleCount += 1
-
-            // Callback
-            let cpuTemp = status.temperatures
-                .filter { k, _ in k.hasPrefix("TC") || k.hasPrefix("Tp") }
-                .values.max() ?? 0
-            let fan0 = status.fans.first.map { $0.actualRPM } ?? 0
-            onSample?("[\(timestamp)] CPU: \(String(format: "%.0f", cpuTemp))°C  Fan: \(fan0) RPM  Samples: \(sampleCount)")
-
-            Thread.sleep(forTimeInterval: sampleInterval)
         }
 
         // Finalize
@@ -208,57 +223,6 @@ public final class ThermalLogger {
 
     /// Output directory path
     public var outputPath: URL { outputDir }
-
-    // MARK: - Process Snapshot
-
-    private struct ProcSnapshot {
-        let pid: Int32
-        let name: String
-        let cpuPct: Double
-    }
-
-    private func topProcesses(limit: Int) -> [ProcSnapshot] {
-        // Use sysctl to get process list
-        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
-        var size = 0
-
-        guard sysctl(&mib, 4, nil, &size, nil, 0) == 0, size > 0 else { return [] }
-
-        let count = size / MemoryLayout<kinfo_proc>.stride
-        var procs = [kinfo_proc](repeating: kinfo_proc(), count: count)
-
-        guard sysctl(&mib, 4, &procs, &size, nil, 0) == 0 else { return [] }
-
-        let actualCount = size / MemoryLayout<kinfo_proc>.stride
-
-        // Get process info — we can't easily get CPU % from sysctl alone,
-        // so we capture the process list and use a simpler approach
-        var results: [ProcSnapshot] = []
-        for i in 0..<actualCount {
-            let proc = procs[i]
-            let pid = proc.kp_proc.p_pid
-            guard pid > 0 else { continue }
-
-            let name = withUnsafePointer(to: proc.kp_proc.p_comm) { ptr in
-                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN)) {
-                    String(cString: $0)
-                }
-            }
-
-            // Skip kernel/system processes
-            guard !name.isEmpty, name != "kernel_task" else { continue }
-
-            let cpuPct = Double(proc.kp_proc.p_pctcpu) / 100.0
-            if cpuPct > 0 {
-                results.append(ProcSnapshot(pid: pid, name: name, cpuPct: cpuPct))
-            }
-        }
-
-        return results
-            .sorted { $0.cpuPct > $1.cpuPct }
-            .prefix(limit)
-            .map { $0 }
-    }
 
     // MARK: - Cleanup
 

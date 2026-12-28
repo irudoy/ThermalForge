@@ -9,14 +9,40 @@ import ServiceManagement
 import SwiftUI
 @preconcurrency import ThermalForgeCore
 
+/// Minimal equatable snapshot of what the menu bar status item actually renders.
+/// Pushing updates to NSStatusItem only when this changes prevents redundant
+/// redraws and AppKit replicant snapshots on every 500ms tick.
+struct MenuBarSnapshot: Equatable {
+    let state: MonitorState
+    let displayedTemp: Int?
+    let needsDaemonUpdate: Bool
+
+    static func make(state: MonitorState, maxTempC: Float?, useFahrenheit: Bool, needsDaemonUpdate: Bool) -> MenuBarSnapshot {
+        let displayed: Int? = maxTempC.map { tempC in
+            let value = useFahrenheit ? tempC * 9 / 5 + 32 : tempC
+            return Int(value)
+        }
+        return MenuBarSnapshot(
+            state: state,
+            displayedTemp: displayed,
+            needsDaemonUpdate: needsDaemonUpdate
+        )
+    }
+}
+
 @MainActor
 final class AppState: ObservableObject {
     @Published var latestStatus: ThermalStatus?
     @Published var activeProfile: FanProfile = .silent
     @Published var monitorState: MonitorState = .idle
-    @Published var maxTemp: Float?
+    /// Not @Published: only feeds MenuBarSnapshot (integer degree), so 0.1°C jitter
+    /// never fires ObservableObject.objectWillChange while the popover is closed.
+    private var maxTemp: Float?
     @Published var useFahrenheit: Bool = UserDefaults.standard.bool(forKey: "useFahrenheit") {
-        didSet { UserDefaults.standard.set(useFahrenheit, forKey: "useFahrenheit") }
+        didSet {
+            UserDefaults.standard.set(useFahrenheit, forKey: "useFahrenheit")
+            publishMenuBarSnapshotIfChanged(force: true)
+        }
     }
     /// Reflects the current SMAppService login-item status so the menu toggle shows the
     /// right state. Initialized from that status as the property's DEFAULT (not reassigned
@@ -30,7 +56,9 @@ final class AppState: ObservableObject {
     /// nil. Non-nil drives the "update needed" banner and menu bar badge — the
     /// long-lived daemon keeps running the old binary after a `brew upgrade`
     /// until `sudo thermalforge install` re-syncs it.
-    @Published var daemonVersionMismatch: String?
+    @Published var daemonVersionMismatch: String? {
+        didSet { publishMenuBarSnapshotIfChanged() }
+    }
     /// A hold set from the CLI (`sudo thermalforge max`) that the app is
     /// reflecting rather than fighting. Non-nil suspends the app's automatic
     /// profile control and drives the "held from Terminal" banner; the user
@@ -47,15 +75,46 @@ final class AppState: ObservableObject {
     /// dismissed version is suppressed until a newer one ships.
     @Published var availableUpdate: AvailableUpdate?
 
+    /// Invoked on the main actor ONLY when the rendered menu bar icon/temp/badge changes.
+    var onMenuBarSnapshotChange: ((MenuBarSnapshot) -> Void)? {
+        didSet {
+            onMenuBarSnapshotChange?(currentMenuBarSnapshot)
+        }
+    }
+
+    private var currentMenuBarSnapshot = MenuBarSnapshot(
+        state: .idle,
+        displayedTemp: nil,
+        needsDaemonUpdate: false
+    )
+    /// Minimum interval between temperature-only updates to the menu bar status item.
+    /// Prevents rapid 2Hz replicant redraws in MenuBarAgent when peak CPU temp jitters
+    /// under variable load; state/badge/unit changes still apply immediately.
+    private static let menuBarTempUpdateInterval: TimeInterval = 2.0
+    private var lastMenuBarTempUpdate: Date = .distantPast
+    /// Whether the dropdown popover is currently visible. While closed, 500ms sensor
+    /// snapshots are staged in `cachedStatus` without firing `@Published latestStatus`
+    /// or re-rendering SwiftUI `MenuBarView`.
+    private var isMenuOpen = false
+    private var cachedStatus: ThermalStatus?
+
     private var monitor: ThermalMonitor?
     private let executor = PrivilegedExecutor()
     private var heartbeatTimer: DispatchSourceTimer?
     /// Consecutive failed heartbeats, for debouncing `daemonUnreachable`.
     private var heartbeatFailures = 0
+    /// Heartbeat tick counter (accessed on `heartbeatQueue` only) to throttle
+    /// `version` queries from every 5s to once a minute (plus first tick & reconnect).
+    private nonisolated(unsafe) var heartbeatTickCount = 0
+    private nonisolated(unsafe) var lastHeartbeatOK = false
 
     /// Runs the 5s heartbeat/version/state polls OFF the main thread so a slow
     /// or hung daemon can never stall the UI run loop (the v0.1.7 freeze).
-    private let heartbeatQueue = DispatchQueue(label: "com.thermalforge.heartbeat", qos: .utility)
+    private let heartbeatQueue = DispatchQueue(
+        label: "com.thermalforge.heartbeat",
+        qos: .utility,
+        autoreleaseFrequency: .workItem
+    )
     /// Off-main, serial, coalescing pump for all daemon-bound fan writes (launch
     /// adopt + monitor ramp commands). It owns its own queue, so this @MainActor
     /// class never runs socket I/O on the main actor — off-main by construction,
@@ -181,77 +240,132 @@ final class AppState: ObservableObject {
         heartbeatTimer?.cancel()
     }
 
+    func setMenuOpen(_ open: Bool) {
+        guard isMenuOpen != open else { return }
+        isMenuOpen = open
+        if open, let cachedStatus {
+            latestStatus = cachedStatus
+        }
+    }
+
+    private func publishMenuBarSnapshotIfChanged(force: Bool = false) {
+        let next = MenuBarSnapshot.make(
+            state: monitorState,
+            maxTempC: maxTemp,
+            useFahrenheit: useFahrenheit,
+            needsDaemonUpdate: daemonVersionMismatch != nil
+        )
+        guard next != currentMenuBarSnapshot else { return }
+
+        let now = Date()
+        let onlyTempChanged =
+            next.state == currentMenuBarSnapshot.state &&
+            next.needsDaemonUpdate == currentMenuBarSnapshot.needsDaemonUpdate &&
+            currentMenuBarSnapshot.displayedTemp != nil
+
+        if !force && onlyTempChanged && now.timeIntervalSince(lastMenuBarTempUpdate) < Self.menuBarTempUpdateInterval {
+            return
+        }
+
+        if next.displayedTemp != currentMenuBarSnapshot.displayedTemp {
+            lastMenuBarTempUpdate = now
+        }
+        currentMenuBarSnapshot = next
+        onMenuBarSnapshotChange?(next)
+    }
+
     // MARK: - Heartbeat
 
     private func startHeartbeat() {
         let client = DaemonClient()
         let timer = DispatchSource.makeTimerSource(queue: heartbeatQueue)
-        timer.schedule(deadline: .now() + 5, repeating: 5)
+        timer.schedule(deadline: .now() + 5, repeating: 5, leeway: .milliseconds(500))
         timer.setEventHandler { [weak self] in
-            // Runs OFF the main thread. Each socket round-trip is bounded by the
-            // request timeout, so a hung daemon can no longer stall the UI.
-
-            // Heartbeat is NOT advisory: it refreshes the supervised hold's
-            // liveness and the daemon watchdog reverts after 15s of silence. One
-            // immediate retry absorbs a transient blip without waiting a full 5s
-            // for the next tick.
-            let firstBeat = (try? client.request(DaemonRequest(verb: .heartbeat)))?.ok == true
-            let hbOK = firstBeat || ((try? client.request(DaemonRequest(verb: .heartbeat)))?.ok == true)
-
-            // Advisory: version + state. On failure/timeout DON'T assert — leave
-            // the last known value untouched rather than clearing the banner on a
-            // transient blip. Only a definitive read updates published state. Both
-            // the `version` reply and an `unsupportedVersion` reply carry the
-            // daemon's build; a reply without one is treated as an older build.
-            let didReadVersion: Bool
-            let versionValue: String?
-            do {
-                let response = try client.request(DaemonRequest(verb: .version))
-                let daemonVersion = response.version ?? "an older build"
-                versionValue = (daemonVersion == ThermalForgeVersion.current) ? nil : daemonVersion
-                didReadVersion = true
-            } catch DaemonError.incompatibleDaemon {
-                // Legacy (pre-Phase-2) daemon in the upgrade window → show the
-                // update-needed banner rather than leaving it stale.
-                versionValue = "an older build"
-                didReadVersion = true
-            } catch {
-                versionValue = nil
-                didReadVersion = false
-            }
-
-            // Poll the daemon's hold so a CLI hold set out-of-band shows up in the
-            // menu bar and suspends our monitor. Unreadable → leave externalHold
-            // as-is (don't clear a reflected CLI hold on a transient failure).
-            let didReadState: Bool
-            let holdValue: DaemonHoldState?
-            if let hold = try? client.readState() {
-                holdValue = hold.isCLIHold ? hold : nil
-                didReadState = true
-            } else {
-                holdValue = nil
-                didReadState = false
-            }
-
-            Task { @MainActor [weak self] in
+            autoreleasepool {
                 guard let self else { return }
-                if didReadVersion { self.daemonVersionMismatch = versionValue }
-                if didReadState { self.externalHold = holdValue }
-                // Daemon reachability — debounced so a single blip doesn't flash the
-                // "fan control unavailable" banner. Two consecutive missed heartbeats
-                // (~10s) is a real outage; any success clears it immediately.
-                if hbOK {
-                    self.heartbeatFailures = 0
-                    self.daemonUnreachable = false
-                } else {
-                    self.heartbeatFailures += 1
-                    if self.heartbeatFailures >= 2 { self.daemonUnreachable = true }
-                }
-            }
+                // Runs OFF the main thread. Each socket round-trip is bounded by the
+                // request timeout, so a hung daemon can no longer stall the UI.
 
-            // Ride the heartbeat as a cheap clock, but hit the network at most once a
-            // day. Runs off-main; nothing here touches published state directly.
-            self?.maybeCheckForUpdate()
+                // Heartbeat is NOT advisory: it refreshes the supervised hold's
+                // liveness and the daemon watchdog reverts after 15s of silence. One
+                // immediate retry absorbs a transient blip without waiting a full 5s
+                // for the next tick.
+                let firstBeat = (try? client.request(DaemonRequest(verb: .heartbeat)))?.ok == true
+                let hbOK = firstBeat || ((try? client.request(DaemonRequest(verb: .heartbeat)))?.ok == true)
+
+                // Query daemon version on first tick, after reconnect, and every 60s
+                // (12 ticks) instead of every 5s: a running daemon's binary only changes
+                // on reinstall/restart.
+                let shouldQueryVersion = (self.heartbeatTickCount % 12 == 0) || (hbOK && !self.lastHeartbeatOK)
+                self.heartbeatTickCount += 1
+                self.lastHeartbeatOK = hbOK
+
+                // Advisory: version + state. On failure/timeout DON'T assert — leave
+                // the last known value untouched rather than clearing the banner on a
+                // transient blip. Only a definitive read updates published state. Both
+                // the `version` reply and an `unsupportedVersion` reply carry the
+                // daemon's build; a reply without one is treated as an older build.
+                let didReadVersion: Bool
+                let versionValue: String?
+                if shouldQueryVersion {
+                    do {
+                        let response = try client.request(DaemonRequest(verb: .version))
+                        let daemonVersion = response.version ?? "an older build"
+                        versionValue = (daemonVersion == ThermalForgeVersion.current) ? nil : daemonVersion
+                        didReadVersion = true
+                    } catch DaemonError.incompatibleDaemon {
+                        // Legacy (pre-Phase-2) daemon in the upgrade window → show the
+                        // update-needed banner rather than leaving it stale.
+                        versionValue = "an older build"
+                        didReadVersion = true
+                    } catch {
+                        versionValue = nil
+                        didReadVersion = false
+                    }
+                } else {
+                    versionValue = nil
+                    didReadVersion = false
+                }
+
+                // Poll the daemon's hold so a CLI hold set out-of-band shows up in the
+                // menu bar and suspends our monitor. Unreadable → leave externalHold
+                // as-is (don't clear a reflected CLI hold on a transient failure).
+                let didReadState: Bool
+                let holdValue: DaemonHoldState?
+                if let hold = try? client.readState() {
+                    holdValue = hold.isCLIHold ? hold : nil
+                    didReadState = true
+                } else {
+                    holdValue = nil
+                    didReadState = false
+                }
+
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if didReadVersion && self.daemonVersionMismatch != versionValue {
+                        self.daemonVersionMismatch = versionValue
+                    }
+                    if didReadState && self.externalHold != holdValue {
+                        self.externalHold = holdValue
+                    }
+                    // Daemon reachability — debounced so a single blip doesn't flash the
+                    // "fan control unavailable" banner. Two consecutive missed heartbeats
+                    // (~10s) is a real outage; any success clears it immediately.
+                    if hbOK {
+                        self.heartbeatFailures = 0
+                        if self.daemonUnreachable { self.daemonUnreachable = false }
+                    } else {
+                        self.heartbeatFailures += 1
+                        if self.heartbeatFailures >= 2 && !self.daemonUnreachable {
+                            self.daemonUnreachable = true
+                        }
+                    }
+                }
+
+                // Ride the heartbeat as a cheap clock, but hit the network at most once a
+                // day. Runs off-main; nothing here touches published state directly.
+                self.maybeCheckForUpdate()
+            }
         }
         timer.resume()
         heartbeatTimer = timer
@@ -344,16 +458,25 @@ final class AppState: ObservableObject {
 
         let monitor = ThermalMonitor(fanControl: fc, profile: activeProfile)
         monitor.onUpdate = { [weak self] status, profile, state in
+            let peakTemp = status.displayPeakTemp
             Task { @MainActor [weak self] in
-                self?.latestStatus = status
-                self?.activeProfile = profile
-                self?.monitorState = state
-                // Max of only the displayed sensors
-                // Peak across all CPU and GPU sensors for menu bar display
-                let displayPrefixes = ["TC", "Tp", "TG", "Tg"]
-                self?.maxTemp = status.temperatures
-                    .filter { key, _ in displayPrefixes.contains(where: { key.hasPrefix($0) }) }
-                    .values.max()
+                guard let self else { return }
+                self.cachedStatus = status
+                // Only publish the full sensor dictionary to SwiftUI when the dropdown
+                // popover is actually visible. When closed, avoid 2Hz ObservableObject churn.
+                if self.isMenuOpen {
+                    self.latestStatus = status
+                }
+                if self.activeProfile != profile {
+                    self.activeProfile = profile
+                }
+                if self.monitorState != state {
+                    self.monitorState = state
+                }
+                if self.maxTemp != peakTemp {
+                    self.maxTemp = peakTemp
+                }
+                self.publishMenuBarSnapshotIfChanged()
             }
         }
         monitor.onFanCommand = { [weak self] command in

@@ -45,12 +45,204 @@ public enum MonitorState: Equatable {
     case safetyOverride
 }
 
+// MARK: - Anomaly Detection
+
+/// Pure, bounded anomaly detector for the 2-second monitor cadence.
+/// Keeps spike detection useful while avoiding log floods:
+/// - higher thresholds calibrated for Apple Silicon per-core burst swings
+/// - cooldowns on repeated anomaly lines and pre-spike process dumps
+/// - pre-spike process history dumped ONLY on upward spikes (never cooling drops)
+/// - compact RLE collapsing for consecutive "idle" snapshots
+public struct ThermalAnomalyDetector {
+    public struct Snapshot: Equatable {
+        public let timestamp: String
+        public let processes: String
+
+        public init(timestamp: String, processes: String) {
+            self.timestamp = timestamp
+            self.processes = processes
+        }
+    }
+
+    public let instantThreshold: Float
+    public let sustainedThreshold: Float
+    public let windowSize: Int
+    public let anomalyCooldown: TimeInterval
+    public let historyDumpCooldown: TimeInterval
+
+    private(set) var tempHistory: [Float] = []
+    private(set) var processBuffer: [Snapshot] = []
+    private var lastInstantLogTime: Date?
+    private var lastSustainedLogTime: Date?
+    private var lastHistoryDumpTime: Date?
+    private var suppressedInstantCount = 0
+    private var suppressedSustainedCount = 0
+
+    public init(
+        instantThreshold: Float = 10.0,
+        sustainedThreshold: Float = 12.0,
+        windowSize: Int = 15,
+        anomalyCooldown: TimeInterval = 30.0,
+        historyDumpCooldown: TimeInterval = 60.0
+    ) {
+        self.instantThreshold = instantThreshold
+        self.sustainedThreshold = sustainedThreshold
+        self.windowSize = max(2, windowSize)
+        self.anomalyCooldown = anomalyCooldown
+        self.historyDumpCooldown = historyDumpCooldown
+    }
+
+    /// Record one monitor-cadence reading and return log lines to emit (empty if normal or cooled down).
+    public mutating func record(
+        temp: Float,
+        timestamp: String,
+        processes: String,
+        fanSummary: String,
+        profileName: String,
+        now: Date,
+        suppressLogging: Bool = false
+    ) -> [String] {
+        processBuffer.append(Snapshot(timestamp: timestamp, processes: processes))
+        if processBuffer.count > windowSize {
+            processBuffer.removeFirst(processBuffer.count - windowSize)
+        }
+
+        var lines: [String] = []
+        var upwardSpikeLogged = false
+
+        if !suppressLogging {
+            // Tier 1: instant swing between consecutive 2s readings
+            if let prevTemp = tempHistory.last {
+                let instantDelta = temp - prevTemp
+                if abs(instantDelta) >= instantThreshold {
+                    if canEmit(last: lastInstantLogTime, now: now, cooldown: anomalyCooldown) {
+                        let direction = instantDelta > 0 ? "spike" : "drop"
+                        let suppressedNote = suppressedInstantCount > 0
+                            ? " (suppressed \(suppressedInstantCount) earlier)"
+                            : ""
+                        lines.append(
+                            "Instant \(direction): \(Self.fmt1(prevTemp))→\(Self.fmt1(temp))°C " +
+                            "(\(Self.fmtSigned1(instantDelta))°C in 2s) | " +
+                            "\(fanSummary) | Profile: \(profileName)\(suppressedNote)"
+                        )
+                        lastInstantLogTime = now
+                        suppressedInstantCount = 0
+                        if instantDelta > 0 { upwardSpikeLogged = true }
+                    } else {
+                        suppressedInstantCount += 1
+                    }
+                }
+            }
+
+            // Tier 2: sustained swing over the rolling window (30s)
+            if tempHistory.count >= windowSize, let oldest = tempHistory.first {
+                let sustainedDelta = temp - oldest
+                if abs(sustainedDelta) >= sustainedThreshold {
+                    if canEmit(last: lastSustainedLogTime, now: now, cooldown: anomalyCooldown) {
+                        let direction = sustainedDelta > 0 ? "spike" : "drop"
+                        let suppressedNote = suppressedSustainedCount > 0
+                            ? " (suppressed \(suppressedSustainedCount) earlier)"
+                            : ""
+                        lines.append(
+                            "Sustained \(direction): \(Self.fmt1(oldest))→\(Self.fmt1(temp))°C " +
+                            "(\(Self.fmtSigned1(sustainedDelta))°C in \(windowSize * 2)s) | " +
+                            "\(fanSummary) | Profile: \(profileName)\(suppressedNote)"
+                        )
+                        lastSustainedLogTime = now
+                        suppressedSustainedCount = 0
+                        if sustainedDelta > 0 { upwardSpikeLogged = true }
+                    } else {
+                        suppressedSustainedCount += 1
+                    }
+                    tempHistory.removeAll(keepingCapacity: true)
+                }
+            }
+
+            // Dump pre-spike process history ONLY on upward spikes, rate-limited by historyDumpCooldown.
+            if upwardSpikeLogged && canEmit(last: lastHistoryDumpTime, now: now, cooldown: historyDumpCooldown) {
+                lines.append(contentsOf: Self.formatProcessHistory(processBuffer))
+                lastHistoryDumpTime = now
+            }
+        }
+
+        tempHistory.append(temp)
+        if tempHistory.count > windowSize {
+            tempHistory.removeFirst(tempHistory.count - windowSize)
+        }
+
+        return lines
+    }
+
+    /// Format the rolling process buffer compactly:
+    /// - one line when all entries are "idle"
+    /// - RLE-collapsed runs for consecutive "idle" entries when active entries exist
+    static func formatProcessHistory(_ buffer: [Snapshot]) -> [String] {
+        guard !buffer.isEmpty else { return [] }
+        let spanSec = buffer.count * 2
+        if buffer.allSatisfy({ $0.processes == "idle" }) {
+            return ["Pre-spike process history (last \(spanSec)s): all idle"]
+        }
+
+        var out: [String] = ["Pre-spike process history (last \(spanSec)s):"]
+        var i = 0
+        while i < buffer.count {
+            let entry = buffer[i]
+            if entry.processes == "idle" {
+                var j = i + 1
+                while j < buffer.count && buffer[j].processes == "idle" { j += 1 }
+                let runLength = j - i
+                if runLength == 1 {
+                    out.append("  \(entry.timestamp): idle")
+                } else {
+                    out.append("  \(entry.timestamp)..\(buffer[j - 1].timestamp): idle (x\(runLength))")
+                }
+                i = j
+            } else {
+                out.append("  \(entry.timestamp): \(entry.processes)")
+                i += 1
+            }
+        }
+        return out
+    }
+
+    private func canEmit(last: Date?, now: Date, cooldown: TimeInterval) -> Bool {
+        guard let last else { return true }
+        return now.timeIntervalSince(last) >= cooldown
+    }
+
+    private static func fmt1(_ value: Float) -> String {
+        let tenths = Int((value * 10).rounded())
+        let sign = tenths < 0 ? "-" : ""
+        let mag = abs(tenths)
+        return "\(sign)\(mag / 10).\(mag % 10)"
+    }
+
+    private static func fmtSigned1(_ value: Float) -> String {
+        let tenths = Int((value * 10).rounded())
+        let sign = tenths >= 0 ? "+" : "-"
+        let mag = abs(tenths)
+        return "\(sign)\(mag / 10).\(mag % 10)"
+    }
+}
+
 // MARK: - Thermal Monitor
 
 public final class ThermalMonitor {
     private let fanControl: FanControl
     private var timer: DispatchSourceTimer?
-    private let queue = DispatchQueue(label: "com.thermalforge.monitor")
+    private let queue = DispatchQueue(
+        label: "com.thermalforge.monitor",
+        autoreleaseFrequency: .workItem
+    )
+    /// Offloads 2-second process sampling and anomaly logging off the 100ms fan control queue
+    /// so occasional proc_pidinfo tail latency never stalls fan ticks.
+    private let monitorQueue = DispatchQueue(
+        label: "com.thermalforge.monitor.anomaly",
+        qos: .utility,
+        autoreleaseFrequency: .workItem
+    )
+    private let monitorInFlightLock = NSLock()
+    private var monitorInFlight = false
 
     public private(set) var activeProfile: FanProfile
     public private(set) var state: MonitorState = .idle
@@ -81,18 +273,11 @@ public final class ThermalMonitor {
 
     private var tempHistory: [Float] = []
 
-    // MARK: - Anomaly Detection
+    // MARK: - Anomaly Detection & Process Sampler
 
-    /// Tracks temps over 30 seconds (15 readings at 2s monitor cadence)
-    private var anomalyHistory: [Float] = []
+    private var anomalyDetector = ThermalAnomalyDetector()
+    private let processSampler = ProcessCPUSampler()
     private var isCalibrating = false
-
-    // MARK: - Process Buffer
-
-    /// Rolling buffer — captures what was running BEFORE a spike.
-    /// 15 snapshots × 2 seconds = 30 seconds of pre-spike history.
-    private var processBuffer: [(timestamp: String, processes: String)] = []
-    private let isoFormatter = ISO8601DateFormatter()
 
     /// Call this to suppress anomaly logging during calibration
     public func setCalibrating(_ value: Bool) {
@@ -126,7 +311,9 @@ public final class ThermalMonitor {
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now(), repeating: interval)
         timer.setEventHandler { [weak self] in
-            self?.tick()
+            autoreleasepool {
+                self?.tick()
+            }
         }
         timer.resume()
         self.timer = timer
@@ -172,9 +359,15 @@ public final class ThermalMonitor {
         // so the client monitor and the daemon's floor read the identical value.
         let maxTemp = status.safetyPeakTemp
 
-        // Monitor cadence: process capture + anomaly detection (every 2 seconds)
+        // Monitor cadence: process capture + anomaly detection (every 2 seconds),
+        // dispatched off the 100ms control queue so process sampling never stalls fan ticks.
         if tickCounter % Self.monitorCadence == 0 {
-            monitorTick(status: status, maxTemp: maxTemp)
+            scheduleMonitorTick(
+                status: status,
+                maxTemp: maxTemp,
+                profileName: activeProfile.name,
+                calibrating: isCalibrating
+            )
         }
 
         // Safety override: any sensor > 95°C
@@ -227,65 +420,59 @@ public final class ThermalMonitor {
     // MARK: - Monitor Cadence (every 2 seconds)
 
     /// Heavy operations: process capture + anomaly detection.
-    /// Runs at 2-second intervals to avoid sysctl overhead at 100ms.
-    private func monitorTick(status: ThermalStatus, maxTemp: Float) {
-        // Rolling process buffer — always capturing, like a security camera
-        let currentProcs = captureTopProcesses()
-        let ts = isoFormatter.string(from: Date())
-        processBuffer.append((timestamp: ts, processes: currentProcs))
-        if processBuffer.count > 15 { processBuffer.removeFirst() }
+    /// Runs at 2-second intervals on monitorQueue so per-process syscalls never stall
+    /// the 100ms fan-control loop. Overlapping ticks are dropped if a sample is still in flight.
+    private func scheduleMonitorTick(
+        status: ThermalStatus,
+        maxTemp: Float,
+        profileName: String,
+        calibrating: Bool
+    ) {
+        monitorInFlightLock.lock()
+        guard !monitorInFlight else {
+            monitorInFlightLock.unlock()
+            return
+        }
+        monitorInFlight = true
+        monitorInFlightLock.unlock()
 
-        // Anomaly detection: two tiers
-        // Tier 1: instant spike — >5°C between consecutive readings (2 seconds)
-        // Tier 2: sustained change — >10°C over 30 seconds
-        if !isCalibrating {
-            var spikeDetected = false
+        let now = Date()
+        let fan0 = status.fans.first
+        let fanSummary = "Fan0: \(fan0?.actualRPM ?? 0) RPM (\(fan0?.mode ?? "?"))"
 
-            // Tier 1: check against previous reading
-            if let prevTemp = anomalyHistory.last {
-                let instantDelta = maxTemp - prevTemp
-                if abs(instantDelta) > 5 {
-                    let direction = instantDelta > 0 ? "spike" : "drop"
-                    let fan0 = status.fans.first
-                    TFLogger.shared.info(
-                        "Instant \(direction): \(String(format: "%.1f", prevTemp))→\(String(format: "%.1f", maxTemp))°C " +
-                        "(\(String(format: "%+.1f", instantDelta))°C in 2s) | " +
-                        "Fan0: \(fan0?.actualRPM ?? 0) RPM (\(fan0?.mode ?? "?")) | " +
-                        "Profile: \(activeProfile.name)"
-                    )
-                    spikeDetected = true
+        monitorQueue.async { [weak self] in
+            autoreleasepool {
+                guard let self else { return }
+                defer {
+                    self.monitorInFlightLock.lock()
+                    self.monitorInFlight = false
+                    self.monitorInFlightLock.unlock()
                 }
-            }
 
-            // Tier 2: check over 30-second window
-            if anomalyHistory.count >= 15 {
-                let oldest = anomalyHistory.first!
-                let sustainedDelta = maxTemp - oldest
-                if abs(sustainedDelta) > 10 {
-                    let direction = sustainedDelta > 0 ? "spike" : "drop"
-                    let fan0 = status.fans.first
-                    TFLogger.shared.info(
-                        "Sustained \(direction): \(String(format: "%.1f", oldest))→\(String(format: "%.1f", maxTemp))°C " +
-                        "(\(String(format: "%+.1f", sustainedDelta))°C in 30s) | " +
-                        "Fan0: \(fan0?.actualRPM ?? 0) RPM (\(fan0?.mode ?? "?")) | " +
-                        "Profile: \(activeProfile.name)"
-                    )
-                    spikeDetected = true
-                    anomalyHistory.removeAll()
+                let currentProcs: String
+                if calibrating {
+                    self.processSampler.reset()
+                    currentProcs = "idle"
+                } else {
+                    let topProcs = self.processSampler.sample(limit: 5, minPercent: 1.0)
+                    currentProcs = ProcessCPUSampler.format(topProcs)
                 }
-            }
 
-            // Dump the rolling buffer on any spike — shows what was running BEFORE
-            if spikeDetected {
-                TFLogger.shared.info("Pre-spike process history (last \(processBuffer.count * 2)s):")
-                for entry in processBuffer {
-                    TFLogger.shared.info("  \(entry.timestamp): \(entry.processes)")
+                let ts = FastTimestamp.iso8601UTC(now)
+                let logLines = self.anomalyDetector.record(
+                    temp: maxTemp,
+                    timestamp: ts,
+                    processes: currentProcs,
+                    fanSummary: fanSummary,
+                    profileName: profileName,
+                    now: now,
+                    suppressLogging: calibrating
+                )
+                if !logLines.isEmpty {
+                    TFLogger.shared.infoBatch(logLines)
                 }
             }
         }
-
-        anomalyHistory.append(maxTemp)
-        if anomalyHistory.count > 15 { anomalyHistory.removeFirst() }
     }
 
     // MARK: - Smart Profile
@@ -486,44 +673,6 @@ public final class ThermalMonitor {
         } else if fansCurrentlyRunning {
             state = .active(profileName: activeProfile.name)
         }
-    }
-
-    // MARK: - Process Capture
-
-    /// Capture top 5 processes by CPU for anomaly logging
-    private func captureTopProcesses() -> String {
-        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
-        var size = 0
-        guard sysctl(&mib, 4, nil, &size, nil, 0) == 0, size > 0 else { return "unavailable" }
-
-        let count = size / MemoryLayout<kinfo_proc>.stride
-        var procs = [kinfo_proc](repeating: kinfo_proc(), count: count)
-        guard sysctl(&mib, 4, &procs, &size, nil, 0) == 0 else { return "unavailable" }
-
-        let actualCount = size / MemoryLayout<kinfo_proc>.stride
-        var results: [(name: String, cpu: Double)] = []
-
-        for i in 0..<actualCount {
-            let proc = procs[i]
-            let pid = proc.kp_proc.p_pid
-            guard pid > 0 else { continue }
-
-            let name = withUnsafePointer(to: proc.kp_proc.p_comm) { ptr in
-                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN)) {
-                    String(cString: $0)
-                }
-            }
-
-            guard !name.isEmpty, name != "kernel_task" else { continue }
-            let cpuPct = Double(proc.kp_proc.p_pctcpu) / 100.0
-            if cpuPct > 0.1 {
-                results.append((name, cpuPct))
-            }
-        }
-
-        let top5 = results.sorted { $0.cpu > $1.cpu }.prefix(5)
-        if top5.isEmpty { return "idle" }
-        return top5.map { "\($0.name)(\(String(format: "%.1f", $0.cpu))%)" }.joined(separator: ", ")
     }
 
     // MARK: - Helpers

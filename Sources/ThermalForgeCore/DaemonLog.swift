@@ -15,6 +15,10 @@ enum DaemonLog {
     static let subsystem = "com.thermalforge.daemon"
     private static let logger = Logger(subsystem: subsystem, category: "daemon")
 
+    static func debug(_ message: String) {
+        logger.debug("\(message, privacy: .public)")
+    }
+
     static func notice(_ message: String) {
         logger.notice("\(message, privacy: .public)")
     }

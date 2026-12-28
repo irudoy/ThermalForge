@@ -100,19 +100,22 @@ extension SocketSuites {
             return fd
         }
 
-        /// Start a server whose deadlines never fire within a test. The dispatch source's
-        /// handler retains the server, so it lives for the rest of the process.
+        /// Start a server whose deadlines never fire within a test. Callers must retain
+        /// the returned instance and call `stop()` in `defer` so `listenFD` is closed
+        /// through the dispatch source's cancel handler.
         private func startServer(_ listenFD: Int32, _ authorizer: any PeerAuthorizing,
                                  maxConnections: Int = 8, maxAcceptsPerEvent: Int = 64,
                                  summaryDelay: TimeInterval = 60,
                                  log: @escaping (String) -> Void = { _ in },
-                                 handle: @escaping (Data) -> DaemonResponse = { _ in .versionResponse("served") }) {
-            ConnectionServer(listenFD: listenFD, authorizer: authorizer,
-                             maxConnections: maxConnections,
-                             maxAcceptsPerEvent: maxAcceptsPerEvent,
-                             headerDeadline: SocketTestLimits.serverDeadline,
-                             requestDeadline: SocketTestLimits.serverDeadline,
-                             summaryDelay: summaryDelay, log: log, handle: handle).start()
+                                 handle: @escaping (Data) -> DaemonResponse = { _ in .versionResponse("served") }) -> ConnectionServer {
+            let server = ConnectionServer(listenFD: listenFD, authorizer: authorizer,
+                                          maxConnections: maxConnections,
+                                          maxAcceptsPerEvent: maxAcceptsPerEvent,
+                                          headerDeadline: SocketTestLimits.serverDeadline,
+                                          requestDeadline: SocketTestLimits.serverDeadline,
+                                          summaryDelay: summaryDelay, log: log, handle: handle)
+            server.start()
+            return server
         }
 
         private func request(_ path: String) throws -> DaemonResponse {
@@ -181,14 +184,14 @@ extension SocketSuites {
         func rejectedPeerIsClosedUnread() throws {
             let path = uniquePath("reject")
             let listenFD = bindListener(path)
-            defer { close(listenFD); unlink(path) }
 
             let handled = Box<Int>()
             let logged = Box<String>()
-            startServer(listenFD, FakeAuthorizer.rejectAll(), log: { logged.append($0) }) { _ in
+            let server = startServer(listenFD, FakeAuthorizer.rejectAll(), log: { logged.append($0) }) { _ in
                 handled.append(1)
                 return .versionResponse("served")
             }
+            defer { server.stop(); unlink(path) }
 
             let client = connectClient(path)
             defer { close(client) }
@@ -208,7 +211,6 @@ extension SocketSuites {
         func rejectionsHoldNoSlots(maxConnections: Int) throws {
             let path = uniquePath("slots\(maxConnections)")
             let listenFD = bindListener(path)
-            defer { close(listenFD); unlink(path) }
 
             // A rejection that held a slot would never give it back (rejected fds never
             // reach connectionFinished), and no deadline fires within the wait, so the
@@ -220,7 +222,8 @@ extension SocketSuites {
                     ? .reject(PeerCredentials(uid: 4294967294, gid: 4294967294))
                     : .allow(PeerCredentials(uid: getuid(), gid: getgid()))
             }
-            startServer(listenFD, fake, maxConnections: maxConnections)
+            let server = startServer(listenFD, fake, maxConnections: maxConnections)
+            defer { server.stop(); unlink(path) }
 
             // Paced on the server's decisions so the test's 16-deep backlog never overflows.
             var rejected: [Int32] = []
@@ -239,7 +242,11 @@ extension SocketSuites {
         func acceptCapRefires() throws {
             let path = uniquePath("cap")
             let listenFD = bindListener(path)
-            defer { close(listenFD); unlink(path) }
+            var server: ConnectionServer?
+            defer {
+                if let server { server.stop() } else { close(listenFD) }
+                unlink(path)
+            }
 
             // 15 connects queued in the backlog BEFORE the server starts: one readable event
             // with 15 pending, which a 1-per-event cap can only drain by firing again.
@@ -255,7 +262,7 @@ extension SocketSuites {
                     ? .reject(PeerCredentials(uid: 4294967294, gid: 4294967294))
                     : .allow(PeerCredentials(uid: getuid(), gid: getgid()))
             }
-            startServer(listenFD, fake, maxAcceptsPerEvent: 1)
+            server = startServer(listenFD, fake, maxAcceptsPerEvent: 1)
 
             let resp = try request(path)
             #expect(resp.version == "served")
@@ -268,16 +275,16 @@ extension SocketSuites {
         func credentialErrorRejects() throws {
             let path = uniquePath("errno")
             let listenFD = bindListener(path)
-            defer { close(listenFD); unlink(path) }
 
             let handled = Box<Int>()
             let logged = Box<String>()
             let authorizer = PeerAuthorizer(ownerUID: getuid(),
                                             credentials: { _ in .failure(PeerCredentialError(errno: EINVAL)) })
-            startServer(listenFD, authorizer, log: { logged.append($0) }) { _ in
+            let server = startServer(listenFD, authorizer, log: { logged.append($0) }) { _ in
                 handled.append(1)
                 return .versionResponse("served")
             }
+            defer { server.stop(); unlink(path) }
 
             let client = connectClient(path)
             defer { close(client) }
@@ -295,9 +302,9 @@ extension SocketSuites {
         func realKernelAllowsOwner() throws {
             let path = uniquePath("real-allow")
             let listenFD = bindListener(path)
-            defer { close(listenFD); unlink(path) }
 
-            startServer(listenFD, PeerAuthorizer(ownerUID: getuid()))
+            let server = startServer(listenFD, PeerAuthorizer(ownerUID: getuid()))
+            defer { server.stop(); unlink(path) }
 
             let resp = try request(path)
             #expect(resp.version == "served")
@@ -307,15 +314,15 @@ extension SocketSuites {
         func realKernelRejectsNonOwner() throws {
             let path = uniquePath("real-reject")
             let listenFD = bindListener(path)
-            defer { close(listenFD); unlink(path) }
 
             let handled = Box<Int>()
             let logged = Box<String>()
-            startServer(listenFD, PeerAuthorizer(ownerUID: getuid() + 1),
-                        log: { logged.append($0) }) { _ in
+            let server = startServer(listenFD, PeerAuthorizer(ownerUID: getuid() + 1),
+                                     log: { logged.append($0) }) { _ in
                 handled.append(1)
                 return .versionResponse("served")
             }
+            defer { server.stop(); unlink(path) }
 
             // Not served, AND the server says why: a rejection line naming our uid. A
             // request that merely timed out would leave no such line.
@@ -332,7 +339,11 @@ extension SocketSuites {
         func credentialsSurvivePeerClose() throws {
             let path = uniquePath("gone")
             let listenFD = bindListener(path)
-            defer { close(listenFD); unlink(path) }
+            var server: ConnectionServer?
+            defer {
+                if let server { server.stop() } else { close(listenFD) }
+                unlink(path)
+            }
 
             // Connect and hang up while the connection still sits in the backlog, then start
             // the server: the check runs against a peer that no longer exists.
@@ -346,7 +357,7 @@ extension SocketSuites {
                 decisions.append(d)
                 return d
             }
-            startServer(listenFD, recording)
+            server = startServer(listenFD, recording)
 
             #expect(decisions.wait { !$0.isEmpty })
             #expect(decisions.all.first == .allow(PeerCredentials(uid: getuid(), gid: getegid())))
@@ -383,14 +394,14 @@ extension SocketSuites {
         func logBoundThroughServer() throws {
             let path = uniquePath("flood")
             let listenFD = bindListener(path)
-            defer { close(listenFD); unlink(path) }
 
             let logged = Box<String>()
             let decisions = Box<Int>()
             let rejectAll = FakeAuthorizer.rejectAll()
             let counting = FakeAuthorizer { fd in decisions.append(1); return rejectAll.decide(fd: fd) }
             let start = Date()
-            startServer(listenFD, counting, summaryDelay: 0.5, log: { logged.append($0) })
+            let server = startServer(listenFD, counting, summaryDelay: 0.5, log: { logged.append($0) })
+            defer { server.stop(); unlink(path) }
 
             var fds: [Int32] = []
             defer { fds.forEach { close($0) } }

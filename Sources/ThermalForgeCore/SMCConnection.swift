@@ -114,7 +114,7 @@ public final class SMCConnection {
         // Get key info (data size)
         input.key = fourCharCode(key)
         input.data8 = SMCCommand.readKeyInfo.rawValue
-        guard callSMC(&input, &output) == kIOReturnSuccess else {
+        guard callSMC(&input, &output) == kIOReturnSuccess, output.result == 0 else {
             return (false, [], 0)
         }
 
@@ -124,7 +124,7 @@ public final class SMCConnection {
         // Read value
         input.keyInfo.dataSize = dataSize
         input.data8 = SMCCommand.readBytes.rawValue
-        guard callSMC(&input, &output) == kIOReturnSuccess else {
+        guard callSMC(&input, &output) == kIOReturnSuccess, output.result == 0 else {
             return (false, [], 0)
         }
 
@@ -140,7 +140,7 @@ public final class SMCConnection {
         // Get key info first
         input.key = fourCharCode(key)
         input.data8 = SMCCommand.readKeyInfo.rawValue
-        guard callSMC(&input, &output) == kIOReturnSuccess else {
+        guard callSMC(&input, &output) == kIOReturnSuccess, output.result == 0 else {
             return false
         }
 

@@ -33,7 +33,13 @@ public enum SMCFanKey {
     public static let status = "F%dSt"
 
     public static func key(_ template: String, fan: Int) -> String {
-        String(format: template, fan)
+        // Pure-Swift fast path avoids ObjC NSString bridging and autorelease churn on 10Hz ticks.
+        if let range = template.range(of: "%d") {
+            var result = template
+            result.replaceSubrange(range, with: String(fan))
+            return result
+        }
+        return String(format: template, fan)
     }
 }
 

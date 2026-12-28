@@ -56,24 +56,26 @@ public final class TFLogger {
     }
     private let logDir: URL
     private let lock = NSLock()
-    private let isoFormatter = ISO8601DateFormatter()
-    private let dateFormatter: DateFormatter
+    /// Open file descriptor for the current day's log file (files destination only).
+    /// Guarded by `lock`; closed on day rollover, clearAll(), and deinit.
+    private var openFD: Int32 = -1
+    private var openDayKey: String = ""
 
     /// How many days of logs to keep. Default 7.
     public var retentionDays: Int = 7
 
     /// Current day's log file (computed from today's date)
     private var currentLogFile: URL {
-        let dateStr = dateFormatter.string(from: Date())
-        return logDir.appendingPathComponent("thermalforge-\(dateStr).log")
+        logFile(forDayKey: FastTimestamp.localDayKey())
+    }
+
+    private func logFile(forDayKey dayKey: String) -> URL {
+        logDir.appendingPathComponent("thermalforge-\(dayKey).log")
     }
 
     init(euid: uid_t = geteuid(), home: URL = FileManager.default.homeDirectoryForCurrentUser) {
         destination = Self.destination(euid: euid, home: home)
         logDir = home.appendingPathComponent("Library/Logs/ThermalForge")
-
-        dateFormatter = DateFormatter()
-        dateFormatter.dateFormat = "yyyy-MM-dd"
 
         // As root, nothing on disk: no folder, no cleanup.
         guard destination != .unifiedLog else { return }
@@ -82,6 +84,10 @@ public final class TFLogger {
 
         // Clean old logs on startup
         cleanExpiredLogs()
+    }
+
+    deinit {
+        closeOpenFDLocked()
     }
 
     // MARK: - Log Categories
@@ -114,49 +120,118 @@ public final class TFLogger {
         write("INFO", message)
     }
 
+    /// Write multiple INFO lines in a single lock acquisition and POSIX write().
+    public func infoBatch(_ messages: [String]) {
+        writeBatch("INFO", messages)
+    }
+
     // MARK: - Writing
 
     private func write(_ category: String, _ message: String) {
+        writeBatch(category, [message])
+    }
+
+    private func writeBatch(_ category: String, _ messages: [String], now: Date = Date()) {
+        guard !messages.isEmpty else { return }
+
         guard destination != .unifiedLog else {
-            unifiedLogSink("ThermalForge CLI (root) [\(category)]: \(message)", category == "ERROR")
+            let isError = category == "ERROR"
+            for message in messages {
+                unifiedLogSink("ThermalForge CLI (root) [\(category)]: \(message)", isError)
+            }
             return
         }
 
         lock.lock()
         defer { lock.unlock() }
 
-        let timestamp = isoFormatter.string(from: Date())
-        let entry = "[\(timestamp)] [\(category)] \(message)\n"
-        let file = currentLogFile
+        let dayKey = FastTimestamp.localDayKey(now)
+        let timestamp = FastTimestamp.iso8601UTC(now)
 
-        if let handle = try? FileHandle(forWritingTo: file) {
-            handle.seekToEndOfFile()
-            if let data = entry.data(using: .utf8) {
-                handle.write(data)
+        var payload = ""
+        payload.reserveCapacity(messages.count * 64)
+        for message in messages {
+            payload += "[\(timestamp)] [\(category)] \(message)\n"
+        }
+
+        guard let fd = ensureOpenFDLocked(forDayKey: dayKey, now: now) else { return }
+        writeAll(fd: fd, string: payload)
+    }
+
+    /// Ensure `openFD` points to a live file for `dayKey`. Reopens on day rollover
+    /// (also pruning expired logs) or if the underlying file was unlinked externally.
+    private func ensureOpenFDLocked(forDayKey dayKey: String, now: Date) -> Int32? {
+        if openFD >= 0 {
+            if openDayKey == dayKey {
+                var st = stat()
+                if fstat(openFD, &st) == 0 && st.st_nlink > 0 {
+                    return openFD
+                }
+            } else {
+                // Day rolled over while process stayed alive: rotate and prune old logs.
+                closeOpenFDLocked()
+                cleanExpiredLogs(referenceDate: now)
             }
-            handle.closeFile()
-        } else {
-            try? entry.write(to: file, atomically: true, encoding: .utf8)
+            closeOpenFDLocked()
+        }
+
+        let file = logFile(forDayKey: dayKey)
+        var fd = open(file.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o644)
+        if fd < 0 && errno == ENOENT {
+            try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+            fd = open(file.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o644)
+        }
+        guard fd >= 0 else { return nil }
+
+        openFD = fd
+        openDayKey = dayKey
+        return fd
+    }
+
+    private func closeOpenFDLocked() {
+        if openFD >= 0 {
+            close(openFD)
+            openFD = -1
+        }
+        openDayKey = ""
+    }
+
+    private func writeAll(fd: Int32, string: String) {
+        var utf8 = string
+        utf8.withUTF8 { buffer in
+            guard let base = buffer.baseAddress else { return }
+            var offset = 0
+            while offset < buffer.count {
+                let n = Darwin.write(fd, base.advanced(by: offset), buffer.count - offset)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return
+                }
+                if n == 0 { return }
+                offset += n
+            }
         }
     }
 
     // MARK: - Cleanup
 
     /// Delete log files older than retentionDays
-    private func cleanExpiredLogs() {
+    func cleanExpiredLogs(referenceDate: Date = Date()) {
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(at: logDir, includingPropertiesForKeys: nil) else { return }
 
-        let cutoff = Calendar.current.date(byAdding: .day, value: -retentionDays, to: Date()) ?? Date()
+        guard let cutoffDate = Calendar.current.date(byAdding: .day, value: -retentionDays, to: referenceDate) else { return }
+        let cutoffKey = FastTimestamp.localDayKey(cutoffDate)
 
         for file in files {
             let name = file.lastPathComponent
             // Match thermalforge-YYYY-MM-DD.log pattern
             guard name.hasPrefix("thermalforge-") && name.hasSuffix(".log") else { continue }
             let dateStr = String(name.dropFirst("thermalforge-".count).dropLast(".log".count))
-            guard let fileDate = dateFormatter.date(from: dateStr) else { continue }
+            guard Self.isValidDayKey(dateStr) else { continue }
 
-            if fileDate < cutoff {
+            // ISO YYYY-MM-DD lexicographical comparison matches chronological order.
+            if dateStr < cutoffKey {
                 try? fm.removeItem(at: file)
             }
         }
@@ -168,13 +243,28 @@ public final class TFLogger {
         }
     }
 
+    private static func isValidDayKey(_ s: String) -> Bool {
+        let bytes = Array(s.utf8)
+        guard bytes.count == 10, bytes[4] == 0x2D, bytes[7] == 0x2D else { return false }
+        for i in [0, 1, 2, 3, 5, 6, 8, 9] {
+            guard bytes[i] >= 0x30 && bytes[i] <= 0x39 else { return false }
+        }
+        return true
+    }
+
     /// Delete all log files
     public func clearAll() {
         guard destination != .unifiedLog else { return }
         lock.lock()
         defer { lock.unlock() }
+        closeOpenFDLocked()
         try? FileManager.default.removeItem(at: logDir)
         try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+    }
+
+    /// Test seam for day rollover and batched writes at an injected timestamp.
+    func writeBatchForTesting(_ category: String, _ messages: [String], now: Date) {
+        writeBatch(category, messages, now: now)
     }
 
     /// Path to today's log file

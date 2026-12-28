@@ -68,7 +68,6 @@ extension SocketSuites {
         func daemonSurvivesVanishedClient() throws {
             let path = "/tmp/tf-sigpipe-daemon-\(getpid()).sock"
             let listenFD = bindListener(path)
-            defer { close(listenFD); unlink(path) }
 
             // The first request parks in `handle` until the client has closed, so the
             // reply is written to a dead peer. Later requests are answered normally.
@@ -90,6 +89,7 @@ extension SocketSuites {
                 return .versionResponse("served")
             }
             server.start()
+            defer { server.stop(); unlink(path) }
 
             let frame = try DaemonProtocol.encodeFrame(DaemonRequest(verb: .version),
                                                        max: DaemonProtocol.maxRequestBytes)
