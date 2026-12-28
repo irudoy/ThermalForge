@@ -366,3 +366,103 @@ struct FanWriteRetryTests {
         #expect(unlockCount == 1)
     }
 }
+
+@Suite("FanRampGovernor deadband and ramp integration")
+struct FanRampGovernorTests {
+
+    @Test("Integrates sub-deadband ramp ticks smoothly and emits once per deadband step")
+    func subDeadbandRampDoesNotStall() {
+        var gov = ThermalMonitor.FanRampGovernor()
+        let minPct: Float = 0.20
+        let rampUp: Float = 0.005 // Smart/Balanced: 5%/s at 100ms tick (half of 1% deadband)
+
+        // First engage sends immediately at minPct
+        let first = gov.step(
+            targetPct: 0.50, minPct: minPct, maxPct: 1.0,
+            rampUpPerTick: rampUp, rampDownPerTick: 0.0025,
+            instantEngage: false, fansCurrentlyRunning: false
+        )
+        #expect(first != nil)
+        #expect(abs((first ?? 0) - minPct) < 0.0001)
+
+        // Next 20 ticks (2 seconds at 5%/s = +10%): should advance governedPercent to 0.30
+        // and send 10 commands (every 2 ticks = 0.01) instead of stalling or sending all 20.
+        var sent: [Float] = []
+        for _ in 0..<20 {
+            if let pct = gov.step(
+                targetPct: 0.50, minPct: minPct, maxPct: 1.0,
+                rampUpPerTick: rampUp, rampDownPerTick: 0.0025,
+                instantEngage: false, fansCurrentlyRunning: true
+            ) {
+                sent.append(pct)
+            }
+        }
+        #expect(abs(gov.governedPercent - 0.30) < 0.001)
+        #expect(sent.count == 10)
+    }
+
+    @Test("Small temperature jitter below 1% deadband sends zero daemon commands")
+    func suppressesJitterBelowDeadband() {
+        var gov = ThermalMonitor.FanRampGovernor()
+        _ = gov.step(
+            targetPct: 0.50, minPct: 0.20, maxPct: 1.0,
+            rampUpPerTick: 1.0, rampDownPerTick: 1.0,
+            instantEngage: true, fansCurrentlyRunning: false
+        )
+
+        let jitterTargets: [Float] = [0.504, 0.496, 0.505, 0.495, 0.508, 0.492]
+        var sends = 0
+        for target in jitterTargets {
+            if gov.step(
+                targetPct: target, minPct: 0.20, maxPct: 1.0,
+                rampUpPerTick: 0.005, rampDownPerTick: 0.0025,
+                instantEngage: false, fansCurrentlyRunning: true
+            ) != nil {
+                sends += 1
+            }
+        }
+        #expect(sends == 0)
+    }
+
+    @Test("Top and bottom boundaries always emit even when delta is below deadband")
+    func emitsOnExactBoundaries() {
+        var gov = ThermalMonitor.FanRampGovernor()
+        _ = gov.step(
+            targetPct: 0.996, minPct: 0.20, maxPct: 1.0,
+            rampUpPerTick: 1.0, rampDownPerTick: 1.0,
+            instantEngage: true, fansCurrentlyRunning: false
+        )
+
+        // +0.004 reaches exact maxPct=1.0 -> must emit
+        let top = gov.step(
+            targetPct: 1.0, minPct: 0.20, maxPct: 1.0,
+            rampUpPerTick: 0.005, rampDownPerTick: 0.0025,
+            instantEngage: false, fansCurrentlyRunning: true
+        )
+        #expect(top == 1.0)
+
+        // Reset near minPct and step down by 0.004 to exact minPct -> must emit
+        gov.reset()
+        _ = gov.step(
+            targetPct: 0.204, minPct: 0.20, maxPct: 1.0,
+            rampUpPerTick: 1.0, rampDownPerTick: 1.0,
+            instantEngage: true, fansCurrentlyRunning: false
+        )
+        let bottom = gov.step(
+            targetPct: 0.20, minPct: 0.20, maxPct: 1.0,
+            rampUpPerTick: 0.005, rampDownPerTick: 0.005,
+            instantEngage: false, fansCurrentlyRunning: true
+        )
+        #expect(bottom == 0.20)
+    }
+
+    @Test("ThermalStatus JSON encoding excludes internal isDetailed flag")
+    func thermalStatusJSONUnchanged() throws {
+        let status = ThermalStatus(fans: [], temperatures: ["Tp01": 55.0], isDetailed: false)
+        let data = try JSONEncoder().encode(status)
+        let json = String(decoding: data, as: UTF8.self)
+        #expect(!json.contains("isDetailed"))
+        #expect(!json.contains("is_detailed"))
+        #expect(json.contains("Tp01"))
+    }
+}

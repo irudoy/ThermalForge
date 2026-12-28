@@ -243,6 +243,7 @@ final class AppState: ObservableObject {
     func setMenuOpen(_ open: Bool) {
         guard isMenuOpen != open else { return }
         isMenuOpen = open
+        monitor?.setDetailedPolling(open)
         if open, let cachedStatus {
             latestStatus = cachedStatus
         }
@@ -457,14 +458,16 @@ final class AppState: ObservableObject {
         guard let fc = try? FanControl() else { return }
 
         let monitor = ThermalMonitor(fanControl: fc, profile: activeProfile)
+        monitor.setDetailedPolling(isMenuOpen)
         monitor.onUpdate = { [weak self] status, profile, state in
             let peakTemp = status.displayPeakTemp
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.cachedStatus = status
-                // Only publish the full sensor dictionary to SwiftUI when the dropdown
-                // popover is actually visible. When closed, avoid 2Hz ObservableObject churn.
-                if self.isMenuOpen {
+                // Only cache/publish detailed snapshots to SwiftUI when the dropdown
+                // popover is visible. Lightweight closed-menu reads never overwrite
+                // cachedStatus with placeholder fan RPMs.
+                if self.isMenuOpen && status.isDetailed {
+                    self.cachedStatus = status
                     self.latestStatus = status
                 }
                 if self.activeProfile != profile {

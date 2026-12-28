@@ -75,7 +75,15 @@ struct SMCParamStruct {
 /// Requires elevated privileges (sudo) for write operations.
 public final class SMCConnection {
 
+    /// SMC firmware status byte returned when a key does not exist on this Mac.
+    private static let smcKeyNotFound: UInt8 = 0x84
+
     private let connection: io_connect_t
+    /// Per-connection cache of key dataSize (0 = key absent on this hardware).
+    /// Key sizes are immutable firmware constants for a given Mac; caching eliminates
+    /// the extra readKeyInfo IOKit call on every read/write and skips absent keys.
+    private let keyInfoLock = NSLock()
+    private var keyInfoCache: [UInt32: UInt32] = [:]
 
     public init?() {
         var iterator: io_iterator_t = 0
@@ -108,23 +116,25 @@ public final class SMCConnection {
 
     /// Read raw bytes from an SMC key
     public func readKey(_ key: String) -> (success: Bool, bytes: [UInt8], size: UInt32) {
-        var input = SMCParamStruct()
-        var output = SMCParamStruct()
-
-        // Get key info (data size)
-        input.key = fourCharCode(key)
-        input.data8 = SMCCommand.readKeyInfo.rawValue
-        guard callSMC(&input, &output) == kIOReturnSuccess, output.result == 0 else {
+        let code = fourCharCode(key)
+        guard let dataSize = cachedDataSize(for: code) else {
             return (false, [], 0)
         }
 
-        let dataSize = output.keyInfo.dataSize
-        guard dataSize > 0 else { return (false, [], 0) }
-
-        // Read value
+        var input = SMCParamStruct()
+        var output = SMCParamStruct()
+        input.key = code
         input.keyInfo.dataSize = dataSize
         input.data8 = SMCCommand.readBytes.rawValue
-        guard callSMC(&input, &output) == kIOReturnSuccess, output.result == 0 else {
+        guard callSMC(&input, &output) == kIOReturnSuccess else {
+            return (false, [], 0)
+        }
+        guard output.result == 0 else {
+            if output.result == Self.smcKeyNotFound {
+                keyInfoLock.lock()
+                keyInfoCache.removeValue(forKey: code)
+                keyInfoLock.unlock()
+            }
             return (false, [], 0)
         }
 
@@ -134,19 +144,16 @@ public final class SMCConnection {
 
     /// Write raw bytes to an SMC key
     public func writeKey(_ key: String, bytes: [UInt8]) -> Bool {
-        var input = SMCParamStruct()
-        var output = SMCParamStruct()
-
-        // Get key info first
-        input.key = fourCharCode(key)
-        input.data8 = SMCCommand.readKeyInfo.rawValue
-        guard callSMC(&input, &output) == kIOReturnSuccess, output.result == 0 else {
+        let code = fourCharCode(key)
+        guard let dataSize = cachedDataSize(for: code) else {
             return false
         }
 
-        // Write value
+        var input = SMCParamStruct()
+        var output = SMCParamStruct()
+        input.key = code
         input.data8 = SMCCommand.writeBytes.rawValue
-        input.keyInfo.dataSize = output.keyInfo.dataSize
+        input.keyInfo.dataSize = dataSize
         input.bytes = arrayToTuple(bytes)
 
         guard callSMC(&input, &output) == kIOReturnSuccess else {
@@ -176,7 +183,7 @@ public final class SMCConnection {
         input.data8 = SMCCommand.getKeyFromIndex.rawValue
         input.data32 = index
 
-        guard callSMC(&input, &output) == kIOReturnSuccess else {
+        guard callSMC(&input, &output) == kIOReturnSuccess, output.result == 0 else {
             return nil
         }
 
@@ -185,20 +192,61 @@ public final class SMCConnection {
 
     /// Read key info (data size and type code)
     public func getKeyInfo(_ key: String) -> (size: UInt32, type: String)? {
+        let code = fourCharCode(key)
         var input = SMCParamStruct()
         var output = SMCParamStruct()
 
-        input.key = fourCharCode(key)
+        input.key = code
+        input.data8 = SMCCommand.readKeyInfo.rawValue
+
+        guard callSMC(&input, &output) == kIOReturnSuccess, output.result == 0 else {
+            return nil
+        }
+
+        let size = output.keyInfo.dataSize
+        keyInfoLock.lock()
+        keyInfoCache[code] = size
+        keyInfoLock.unlock()
+
+        return (size, fourCharString(output.keyInfo.dataType))
+    }
+
+    // MARK: - Private
+
+    /// Return cached dataSize (> 0) for `code`, querying SMC once per key.
+    /// Absent keys (kSMCKeyNotFound / size 0) are cached as 0; transient IOKit errors are not cached.
+    private func cachedDataSize(for code: UInt32) -> UInt32? {
+        keyInfoLock.lock()
+        if let cached = keyInfoCache[code] {
+            keyInfoLock.unlock()
+            return cached > 0 ? cached : nil
+        }
+        keyInfoLock.unlock()
+
+        var input = SMCParamStruct()
+        var output = SMCParamStruct()
+        input.key = code
         input.data8 = SMCCommand.readKeyInfo.rawValue
 
         guard callSMC(&input, &output) == kIOReturnSuccess else {
             return nil
         }
 
-        return (output.keyInfo.dataSize, fourCharString(output.keyInfo.dataType))
-    }
+        if output.result == 0 {
+            let size = output.keyInfo.dataSize
+            keyInfoLock.lock()
+            keyInfoCache[code] = size
+            keyInfoLock.unlock()
+            return size > 0 ? size : nil
+        }
 
-    // MARK: - Private
+        if output.result == Self.smcKeyNotFound {
+            keyInfoLock.lock()
+            keyInfoCache[code] = 0
+            keyInfoLock.unlock()
+        }
+        return nil
+    }
 
     private func callSMC(_ input: inout SMCParamStruct, _ output: inout SMCParamStruct) -> kern_return_t {
         var outputSize = MemoryLayout<SMCParamStruct>.stride

@@ -44,6 +44,20 @@ public struct FanInfo {
 public struct ThermalStatus: Encodable {
     public let fans: [FanStatus]
     public let temperatures: [String: Float]
+    /// True when this snapshot includes live fan RPMs and auxiliary sensors (not a
+    /// lightweight control-loop read). Excluded from JSON encoding via CodingKeys.
+    public let isDetailed: Bool
+
+    public init(fans: [FanStatus], temperatures: [String: Float], isDetailed: Bool = true) {
+        self.fans = fans
+        self.temperatures = temperatures
+        self.isDetailed = isDetailed
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case fans
+        case temperatures
+    }
 
     public struct FanStatus: Encodable {
         public let index: Int
@@ -100,6 +114,10 @@ public final class FanControl {
     /// and the CLI as the user; the unified log when running as root). The daemon
     /// sets this so its lines carry the daemon's own prefix.
     var logSink: ((String) -> Void)?
+    /// Cached immutable hardware constants (fan count and per-fan min/max RPM).
+    private let hardwareCacheLock = NSLock()
+    private var cachedFanCount: Int?
+    private var cachedFanBounds: [Int: (min: Float, max: Float)] = [:]
 
     public init() throws {
         guard let connection = SMCConnection() else {
@@ -127,11 +145,42 @@ public final class FanControl {
     // MARK: - Fan Count
 
     public func fanCount() throws -> Int {
+        hardwareCacheLock.lock()
+        if let count = cachedFanCount {
+            hardwareCacheLock.unlock()
+            return count
+        }
+        hardwareCacheLock.unlock()
+
         let result = smc.readKey(SMCFanKey.count)
         guard result.success, !result.bytes.isEmpty else {
             throw ThermalForgeError.readFailed(SMCFanKey.count)
         }
-        return Int(result.bytes[0])
+        let count = Int(result.bytes[0])
+        if count > 0 {
+            hardwareCacheLock.lock()
+            cachedFanCount = count
+            hardwareCacheLock.unlock()
+        }
+        return count
+    }
+
+    private func fanBounds(for index: Int) -> (min: Float, max: Float) {
+        hardwareCacheLock.lock()
+        if let bounds = cachedFanBounds[index] {
+            hardwareCacheLock.unlock()
+            return bounds
+        }
+        hardwareCacheLock.unlock()
+
+        let minimum = readFanFloat(index, template: SMCFanKey.minimum)
+        let maximum = readFanFloat(index, template: SMCFanKey.maximum)
+        if minimum > 0 && maximum > 0 {
+            hardwareCacheLock.lock()
+            cachedFanBounds[index] = (minimum, maximum)
+            hardwareCacheLock.unlock()
+        }
+        return (minimum, maximum)
     }
 
     // MARK: - Read Fan Info
@@ -139,8 +188,9 @@ public final class FanControl {
     public func fanInfo(_ index: Int) throws -> FanInfo {
         let actual = readFanFloat(index, template: SMCFanKey.actual)
         let target = readFanFloat(index, template: SMCFanKey.target)
-        let minimum = readFanFloat(index, template: SMCFanKey.minimum)
-        let maximum = readFanFloat(index, template: SMCFanKey.maximum)
+        let bounds = fanBounds(for: index)
+        let minimum = bounds.min
+        let maximum = bounds.max
 
         let modeKey = SMCFanKey.key(modeKeyTemplate, fan: index)
         let modeResult = smc.readKey(modeKey)
@@ -474,35 +524,57 @@ public final class FanControl {
 
     // MARK: - Status
 
-    /// Read current fan speeds and temperatures
+    /// Read current fan speeds and temperatures (full snapshot).
     public func status() throws -> ThermalStatus {
+        try controlStatus(includeFans: true, includeAuxiliaryTemps: true)
+    }
+
+    /// Lightweight status read for high-frequency control loops.
+    /// - `includeFans: false` skips per-tick actual/target/mode SMC reads while still
+    ///   providing cached hardware min/max RPM bounds for curve calculation.
+    /// - `includeAuxiliaryTemps: false` reads only CPU/GPU safety keys (`TC`/`Tp`/`TG`/`Tg`)
+    ///   instead of probing memory/SSD/battery/ambient sensors when no UI is visible.
+    public func controlStatus(includeFans: Bool, includeAuxiliaryTemps: Bool) throws -> ThermalStatus {
         let count = try fanCount()
         var fans: [ThermalStatus.FanStatus] = []
+        fans.reserveCapacity(count)
 
         for i in 0..<count {
-            let info = try fanInfo(i)
-            fans.append(ThermalStatus.FanStatus(
-                index: i,
-                actualRPM: Int(info.actualRPM),
-                targetRPM: Int(info.targetRPM),
-                minRPM: Int(info.minRPM),
-                maxRPM: Int(info.maxRPM),
-                mode: info.mode
-            ))
+            if includeFans {
+                let info = try fanInfo(i)
+                fans.append(ThermalStatus.FanStatus(
+                    index: i,
+                    actualRPM: Int(info.actualRPM),
+                    targetRPM: Int(info.targetRPM),
+                    minRPM: Int(info.minRPM),
+                    maxRPM: Int(info.maxRPM),
+                    mode: info.mode
+                ))
+            } else {
+                let bounds = fanBounds(for: i)
+                fans.append(ThermalStatus.FanStatus(
+                    index: i,
+                    actualRPM: 0,
+                    targetRPM: 0,
+                    minRPM: Int(bounds.min),
+                    maxRPM: Int(bounds.max),
+                    mode: "unknown"
+                ))
+            }
         }
 
-        // Probe temperature keys across all known Apple Silicon generations.
-        // Keys that don't exist on a given machine are skipped automatically.
-        // Labels use the raw SMC key name — no assumptions about what a key
-        // means on hardware we haven't verified.
-        // Probe every known thermal key (flt/ioft decoded by size in readTemp). Keys
-        // that don't exist on this machine return nil and are skipped.
+        let keys = includeAuxiliaryTemps ? Self.thermalKeys : Self.safetyTempKeys
         var temps: [String: Float] = [:]
-        for key in Self.thermalKeys {
+        temps.reserveCapacity(keys.count)
+        for key in keys {
             if let t = readTemp(key) { temps[key] = t }
         }
 
-        return ThermalStatus(fans: fans, temperatures: temps)
+        return ThermalStatus(
+            fans: fans,
+            temperatures: temps,
+            isDetailed: includeFans && includeAuxiliaryTemps
+        )
     }
 
     // MARK: - Discover

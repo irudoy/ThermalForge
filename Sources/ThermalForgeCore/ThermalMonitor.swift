@@ -265,9 +265,80 @@ public final class ThermalMonitor {
 
     // MARK: - Fan State
 
-    private var lastAppliedRPMPercent: Float = 0
+    /// Integrates ramp rates cleanly on every 100ms tick while gating daemon IPC writes
+    /// behind a 1% (~55-60 RPM) deadband so minor temperature jitter doesn't spam sockets.
+    struct FanRampGovernor {
+        static let sendDeadband: Float = 0.01
+
+        private(set) var governedPercent: Float = 0
+        private(set) var lastSentPercent: Float = 0
+
+        mutating func reset() {
+            governedPercent = 0
+            lastSentPercent = 0
+        }
+
+        mutating func forceMax() {
+            governedPercent = 1.0
+            lastSentPercent = 1.0
+        }
+
+        mutating func step(
+            targetPct: Float,
+            minPct: Float,
+            maxPct: Float,
+            rampUpPerTick: Float,
+            rampDownPerTick: Float,
+            instantEngage: Bool,
+            fansCurrentlyRunning: Bool
+        ) -> Float? {
+            let effectiveMaxPct = max(maxPct, minPct)
+            let clampedTarget = min(max(targetPct, minPct), effectiveMaxPct)
+            if !fansCurrentlyRunning {
+                // Fans physically jump from 0 to at least minRPM on engage; start ramp
+                // integration from minPct (or immediately maxPct when instantEngage).
+                governedPercent = instantEngage ? clampedTarget : min(clampedTarget, max(minPct, governedPercent))
+            } else if clampedTarget > governedPercent {
+                governedPercent = instantEngage
+                    ? clampedTarget
+                    : min(clampedTarget, governedPercent + rampUpPerTick)
+            } else if clampedTarget < governedPercent {
+                governedPercent = max(clampedTarget, governedPercent - rampDownPerTick)
+            }
+
+            let atTopBoundary = governedPercent >= effectiveMaxPct && lastSentPercent < effectiveMaxPct
+            let atBottomBoundary = governedPercent <= minPct && lastSentPercent > minPct
+            let shouldSend = !fansCurrentlyRunning
+                || abs(governedPercent - lastSentPercent) >= Self.sendDeadband - 1e-5
+                || atTopBoundary
+                || atBottomBoundary
+
+            guard shouldSend else { return nil }
+            lastSentPercent = governedPercent
+            return governedPercent
+        }
+    }
+
+    private var rampGovernor = FanRampGovernor()
     private var fansCurrentlyRunning = false
     private var sustainedAboveCount = 0
+    /// When false (menu bar popover closed), 100ms control ticks read only CPU/GPU
+    /// sensors and skip auxiliary sensors and per-tick fan RPM reads (fans are still
+    /// sampled every 2s for anomaly logs).
+    private var detailedPolling = true
+
+    /// Toggle full sensor/fan polling (enable while popover UI is visible).
+    /// Enabling immediately emits a fresh full status snapshot so the UI never displays stale values.
+    public func setDetailedPolling(_ enabled: Bool) {
+        queue.async { [self] in
+            let wasDetailed = detailedPolling
+            detailedPolling = enabled
+            if enabled && !wasDetailed, let full = try? fanControl.status() {
+                latestStatus = full
+                onUpdate?(full, activeProfile, state)
+            }
+        }
+    }
 
     // MARK: - Smart Profile State
 
@@ -328,7 +399,7 @@ public final class ThermalMonitor {
     public func switchProfile(_ profile: FanProfile) {
         queue.async { [self] in
             activeProfile = profile
-            lastAppliedRPMPercent = 0
+            rampGovernor.reset()
             fansCurrentlyRunning = false
             sustainedAboveCount = 0
             tickCounter = 0
@@ -352,7 +423,17 @@ public final class ThermalMonitor {
     // MARK: - Polling
 
     private func tick() {
-        guard let status = try? fanControl.status() else { return }
+        let isMonitorTick = (tickCounter % Self.monitorCadence == 0)
+        let status: ThermalStatus?
+        if detailedPolling {
+            status = try? fanControl.status()
+        } else {
+            status = try? fanControl.controlStatus(
+                includeFans: isMonitorTick,
+                includeAuxiliaryTemps: false
+            )
+        }
+        guard let status else { return }
         latestStatus = status
 
         // Peak CPU (TC/Tp) + GPU (TG/Tg) — the shared safety-floor sensor extraction,
@@ -361,7 +442,7 @@ public final class ThermalMonitor {
 
         // Monitor cadence: process capture + anomaly detection (every 2 seconds),
         // dispatched off the 100ms control queue so process sampling never stalls fan ticks.
-        if tickCounter % Self.monitorCadence == 0 {
+        if isMonitorTick {
             scheduleMonitorTick(
                 status: status,
                 maxTemp: maxTemp,
@@ -376,7 +457,7 @@ public final class ThermalMonitor {
                 applyCommand(.setMax)
                 state = .safetyOverride
                 fansCurrentlyRunning = true
-                lastAppliedRPMPercent = 1.0
+                rampGovernor.forceMax()
                 TFLogger.shared.safety("Override triggered: \(String(format: "%.1f", maxTemp))°C — fans maxed")
             }
             if tickCounter % Self.uiUpdateCadence == 0 {
@@ -499,7 +580,7 @@ public final class ThermalMonitor {
         // Below stop threshold and fans running: turn off (with hysteresis)
         if peakTemp < Self.smartStopTemp && fansCurrentlyRunning && rateOfChange() <= 0 {
             applyCommand(.resetAuto)
-            lastAppliedRPMPercent = 0
+            rampGovernor.reset()
             fansCurrentlyRunning = false
             state = .idle
             TFLogger.shared.fan("Smart fans off: \(String(format: "%.1f", peakTemp))°C below \(Int(Self.smartStopTemp))°C")
@@ -558,26 +639,26 @@ public final class ThermalMonitor {
             targetPct = minPct
         }
 
-        // Ramp governors — per-profile rates, per-tick amounts
+        // Ramp governors — per-profile rates, per-tick amounts with deadband gating
         let rampUp = activeProfile.curve.rampUpPerSec * tickInterval
         let rampDown = activeProfile.curve.rampDownPerSec * tickInterval
 
-        if targetPct > lastAppliedRPMPercent {
-            targetPct = min(targetPct, lastAppliedRPMPercent + rampUp)
-        } else if targetPct < lastAppliedRPMPercent {
-            targetPct = max(targetPct, lastAppliedRPMPercent - rampDown)
-        }
-
-        // Apply if changed meaningfully (threshold scaled for 100ms ticks)
-        if abs(targetPct - lastAppliedRPMPercent) > 0.002 {
-            let targetRPM = max(maxRPM * targetPct, minRPM)
+        if let nextPct = rampGovernor.step(
+            targetPct: targetPct,
+            minPct: minPct,
+            maxPct: 1.0,
+            rampUpPerTick: rampUp,
+            rampDownPerTick: rampDown,
+            instantEngage: false,
+            fansCurrentlyRunning: fansCurrentlyRunning
+        ) {
+            let targetRPM = max(maxRPM * nextPct, minRPM)
             applyCommand(.setRPM(targetRPM))
 
             if !fansCurrentlyRunning {
                 TFLogger.shared.fan("Smart fans on: \(Int(targetRPM)) RPM at \(String(format: "%.1f", peakTemp))°C")
             }
 
-            lastAppliedRPMPercent = targetPct
             fansCurrentlyRunning = true
             state = .active(profileName: "Smart")
         } else if fansCurrentlyRunning {
@@ -608,7 +689,7 @@ public final class ThermalMonitor {
             if fansCurrentlyRunning {
                 applyCommand(.resetAuto)
                 fansCurrentlyRunning = false
-                lastAppliedRPMPercent = 0
+                rampGovernor.reset()
                 state = .idle
             }
             return
@@ -620,7 +701,7 @@ public final class ThermalMonitor {
             if fansCurrentlyRunning {
                 applyCommand(.resetAuto)
                 fansCurrentlyRunning = false
-                lastAppliedRPMPercent = 0
+                rampGovernor.reset()
                 state = .idle
                 TFLogger.shared.fan("Fans off: \(String(format: "%.1f", peakTemp))°C below \(Int(curve.stopTemp))°C [\(activeProfile.name)]")
             }
@@ -638,36 +719,30 @@ public final class ThermalMonitor {
         }
 
         // 0.001 signals "keep at minimum" (hysteresis band)
-        var targetPct = rawTarget <= 0.001 ? minRPM / maxRPM : rawTarget
+        let minPct = minRPM / maxRPM
+        let rawClamped = rawTarget <= 0.001 ? minPct : rawTarget
+        let targetPct = min(max(rawClamped, minPct), curve.maxRPMPercent)
 
-        // Clamp to valid range
-        targetPct = min(max(targetPct, minRPM / maxRPM), curve.maxRPMPercent)
-
-        // Ramp governors — per-profile rates, per-tick amounts
+        // Ramp governors — per-profile rates, per-tick amounts with deadband gating
         let rampUp = curve.rampUpPerSec * tickInterval
         let rampDown = curve.rampDownPerSec * tickInterval
 
-        if targetPct > lastAppliedRPMPercent {
-            if !curve.instantEngage {
-                // Governed ramp-up
-                targetPct = min(targetPct, lastAppliedRPMPercent + rampUp)
-            }
-            // instantEngage: skip governor, jump directly to target
-        } else if targetPct < lastAppliedRPMPercent {
-            // Ramp-down governor always applies (even for instantEngage profiles)
-            targetPct = max(targetPct, lastAppliedRPMPercent - rampDown)
-        }
-
-        // Apply if changed meaningfully (threshold scaled for 100ms ticks)
-        if abs(targetPct - lastAppliedRPMPercent) > 0.002 {
-            let targetRPM = max(maxRPM * targetPct, minRPM)
+        if let nextPct = rampGovernor.step(
+            targetPct: targetPct,
+            minPct: minPct,
+            maxPct: curve.maxRPMPercent,
+            rampUpPerTick: rampUp,
+            rampDownPerTick: rampDown,
+            instantEngage: curve.instantEngage,
+            fansCurrentlyRunning: fansCurrentlyRunning
+        ) {
+            let targetRPM = max(maxRPM * nextPct, minRPM)
             applyCommand(.setRPM(targetRPM))
 
             if !fansCurrentlyRunning {
                 TFLogger.shared.fan("Fans on: \(Int(targetRPM)) RPM at \(String(format: "%.1f", peakTemp))°C [\(activeProfile.name)]")
             }
 
-            lastAppliedRPMPercent = targetPct
             fansCurrentlyRunning = true
             state = .active(profileName: activeProfile.name)
         } else if fansCurrentlyRunning {

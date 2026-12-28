@@ -431,6 +431,11 @@ public final class DaemonServer {
     private let ownerUID: uid_t
     /// Serializes all SMC access — prevents data race between client handler and watchdog
     private let smcLock = NSLock()
+    /// True while applying a routine supervised (`!oneshot`) `set`/`setfan` command
+    /// so `fanControl.logSink` demotes those high-frequency RPM messages to debug
+    /// while CLI `--oneshot`, `max`, `auto`, wake re-apply, and thermal floor
+    /// transitions stay on persistent notice. Guarded by smcLock.
+    private var demoteRoutineSetLog = false
     /// The current hold and its owner. Re-applied after sleep/wake; the watchdog
     /// reverts it only when it's `.supervised` and the app has gone silent.
     private var hold: HoldState = .none
@@ -468,8 +473,10 @@ public final class DaemonServer {
     public init(fanControl: FanControl, ownerUID: uid_t,
                 sampleMaxTemp: (() -> Float?)? = nil) throws {
         // First, before anything can log: the daemon's fan messages go to the
-        // unified log with the daemon's own prefix.
-        fanControl.logSink = { DaemonLog.notice("ThermalForge daemon: \($0)") }
+        // unified log with the daemon's own prefix (defaulting to notice).
+        fanControl.logSink = { message in
+            DaemonLog.notice("ThermalForge daemon: \(message)")
+        }
         self.fanControl = fanControl
         self.ownerUID = ownerUID
         // Cache fan RPM limits once (fixed hardware constants). Empty on a read failure
@@ -541,6 +548,17 @@ public final class DaemonServer {
             let err = errno
             close(fd)
             throw Self.startFailure(.listenFailed(errno: err))
+        }
+
+        // Now that self is fully initialized, demote routine supervised set/setfan
+        // messages to debug while keeping CLI --oneshot, max, auto, wake re-apply,
+        // and thermal floor messages on persistent notice.
+        fanControl.logSink = { [weak self] message in
+            if self?.demoteRoutineSetLog == true {
+                DaemonLog.debug("ThermalForge daemon: \(message)")
+            } else {
+                DaemonLog.notice("ThermalForge daemon: \(message)")
+            }
         }
     }
 
@@ -916,10 +934,14 @@ public final class DaemonServer {
         let response = process(request)
         smcLock.unlock()
         // Verb + outcome only — never raw client bytes.
-        // Routine read-only/poll verbs (heartbeat, version, state) that succeed go to
-        // debug level so unified-log persistence doesn't write ~50k disk entries/day.
+        // Routine read-only/poll verbs and supervised profile ramp steps (`!oneshot`
+        // `set`/`setfan`) that succeed go to debug level so unified-log persistence
+        // doesn't write millions of disk entries/day. Explicit CLI `--oneshot` commands,
+        // `max`/`auto`, and any errors remain on persistent notice level.
         let line = "ThermalForge daemon: verb=\(request.verb.rawValue) outcome=\(response.ok ? "ok" : (response.error?.rawValue ?? "error"))"
-        if response.ok && (request.verb == .heartbeat || request.verb == .version || request.verb == .state) {
+        let isRoutinePoll = request.verb == .heartbeat || request.verb == .version || request.verb == .state
+        let isRoutineRamp = !request.oneshot && (request.verb == .set || request.verb == .setfan)
+        if response.ok && (isRoutinePoll || isRoutineRamp) {
             DaemonLog.debug(line)
         } else {
             DaemonLog.notice(line)
@@ -992,7 +1014,11 @@ public final class DaemonServer {
                 if !allowWrite() { response = rateLimited; break }
                 if blockedByCLIHold() { response = .failure(.heldByCLI, "held by cli"); break }
                 let (clamped, note) = clampRPM(Float(rpm), fan: 0)
-                if !isSuspended() { try fanControl.setAllFans(rpm: clamped) }
+                if !isSuspended() {
+                    demoteRoutineSetLog = !oneshot
+                    defer { demoteRoutineSetLog = false }
+                    try fanControl.setAllFans(rpm: clamped)
+                }
                 recordHold("set \(Int(clamped))")
                 response = .ok(note: note, appliedRPM: Int(clamped))
             case .setfan:
@@ -1003,7 +1029,11 @@ public final class DaemonServer {
                 if !allowWrite() { response = rateLimited; break }
                 if blockedByCLIHold() { response = .failure(.heldByCLI, "held by cli"); break }
                 let (clamped, note) = clampRPM(Float(rpm), fan: index)
-                if !isSuspended() { try fanControl.setSpeed(fan: index, rpm: clamped) }
+                if !isSuspended() {
+                    demoteRoutineSetLog = !oneshot
+                    defer { demoteRoutineSetLog = false }
+                    try fanControl.setSpeed(fan: index, rpm: clamped)
+                }
                 recordHold("setfan \(index) \(Int(clamped))")
                 response = .ok(note: note, appliedRPM: Int(clamped))
             case .status:
