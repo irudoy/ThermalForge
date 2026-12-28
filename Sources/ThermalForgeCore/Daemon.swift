@@ -495,6 +495,10 @@ public final class DaemonServer {
 
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw Self.startFailure(.socketFailed(errno: errno)) }
+        // Set SO_NOSIGPIPE before listen() so every pending connection created in the
+        // kernel backlog inherits it even if the peer closes before accept() runs.
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
         self.socketFD = fd
 
         // Remove stale socket (safe now: only root can have created anything in
@@ -571,6 +575,9 @@ public final class DaemonServer {
 
     /// Run the server loop (blocks forever)
     public func run() {
+        // Defense in depth: never let a vanished client socket or pipe terminate
+        // the daemon process with SIGPIPE (SO_NOSIGPIPE on listenFD is primary).
+        signal(SIGPIPE, SIG_IGN)
         DaemonLog.notice("ThermalForge daemon: listening on \(ThermalForgeDaemon.socketPath)")
 
         // Start holding nothing with nothing pinned, before any client can connect

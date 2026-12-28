@@ -465,4 +465,27 @@ struct FanRampGovernorTests {
         #expect(!json.contains("is_detailed"))
         #expect(json.contains("Tp01"))
     }
+
+    @Test("MenuBarTempThrottle delays minor 1-2C jitter to 6s while allowing >=3C swings at 2s")
+    func menuBarTempThrottlePolicy() {
+        // Equal values never publish
+        #expect(!MenuBarTempThrottle.shouldPublishTemperatureChange(from: 70, to: 70, elapsed: 100, useFahrenheit: false))
+        // Initial appearance or nil transition publishes immediately
+        #expect(MenuBarTempThrottle.shouldPublishTemperatureChange(from: nil, to: 70, elapsed: 0, useFahrenheit: false))
+        #expect(MenuBarTempThrottle.shouldPublishTemperatureChange(from: 70, to: nil, elapsed: 0, useFahrenheit: false))
+
+        // Minor 1-2C jitter suppressed below 6s, allowed at >=6s
+        #expect(!MenuBarTempThrottle.shouldPublishTemperatureChange(from: 70, to: 71, elapsed: 2.0, useFahrenheit: false))
+        #expect(!MenuBarTempThrottle.shouldPublishTemperatureChange(from: 70, to: 72, elapsed: 5.9, useFahrenheit: false))
+        #expect(MenuBarTempThrottle.shouldPublishTemperatureChange(from: 70, to: 71, elapsed: 6.0, useFahrenheit: false))
+
+        // Significant >=3C swing suppressed below 2s, allowed at >=2s
+        #expect(!MenuBarTempThrottle.shouldPublishTemperatureChange(from: 70, to: 73, elapsed: 1.9, useFahrenheit: false))
+        #expect(MenuBarTempThrottle.shouldPublishTemperatureChange(from: 70, to: 73, elapsed: 2.0, useFahrenheit: false))
+        #expect(MenuBarTempThrottle.shouldPublishTemperatureChange(from: 70, to: 67, elapsed: 2.0, useFahrenheit: false))
+
+        // Fahrenheit threshold uses 5F (~2.8C)
+        #expect(!MenuBarTempThrottle.shouldPublishTemperatureChange(from: 150, to: 154, elapsed: 2.0, useFahrenheit: true))
+        #expect(MenuBarTempThrottle.shouldPublishTemperatureChange(from: 150, to: 155, elapsed: 2.0, useFahrenheit: true))
+    }
 }

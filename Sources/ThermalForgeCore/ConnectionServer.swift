@@ -72,6 +72,11 @@ final class ConnectionServer: @unchecked Sendable {
     /// is read from it or written to it, it never holds a slot, and connectionFinished
     /// never runs for it.
     func start() {
+        // Set SO_NOSIGPIPE on listenFD so connections accepted from it inherit the
+        // flag from birth. On macOS, calling setsockopt(SO_NOSIGPIPE) after accept()
+        // fails with EINVAL if the peer already closed while queued in the backlog.
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(listenFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
         _ = fcntl(listenFD, F_SETFL, fcntl(listenFD, F_GETFL, 0) | O_NONBLOCK)
         let fd = listenFD
         let group = DispatchGroup()
@@ -88,6 +93,10 @@ final class ConnectionServer: @unchecked Sendable {
                 guard case .allow = decision else {
                     close(clientFD)
                     logRejection(decision)
+                    continue
+                }
+                guard Self.ensureNoSigPipe(clientFD) else {
+                    close(clientFD)
                     continue
                 }
                 activeConnections += 1
@@ -172,16 +181,28 @@ final class ConnectionServer: @unchecked Sendable {
         }
     }
 
+    /// Ensures `SO_NOSIGPIPE` is active on an accepted socket.
+    /// On macOS AF_UNIX sockets, `setsockopt(SO_NOSIGPIPE)` fails with `EINVAL` if
+    /// the peer already closed before `accept()`, so we fall back to checking whether
+    /// `fd` inherited `SO_NOSIGPIPE` from `listenFD`. Returning false tells the accept
+    /// loop to close the socket rather than risk a fatal SIGPIPE when writing a reply.
+    private static func ensureNoSigPipe(_ fd: Int32) -> Bool {
+        var on: Int32 = 1
+        let size = socklen_t(MemoryLayout<Int32>.size)
+        if setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, size) == 0 {
+            return true
+        }
+        var current: Int32 = 0
+        var len = size
+        return getsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &current, &len) == 0 && current != 0
+    }
+
     /// One request/response per connection. A per-connection SERIAL queue serializes this
     /// connection's reads/writes/timers (they never race); different connections run
     /// concurrently. The header deadline closes a connect-and-hang fast (freeing its slot
     /// so a queued request isn't starved); the full deadline bounds a slow/partial body.
     private func handleConnection(_ fd: Int32) {
-        // A client that hangs up before its reply is written must cost us an EPIPE,
-        // not a SIGPIPE: the default action would terminate the daemon. Any new socket
-        // the daemon writes to must set SO_NOSIGPIPE too.
-        var on: Int32 = 1
-        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        // SO_NOSIGPIPE is already guaranteed by ensureNoSigPipe() in the accept loop.
         _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK)
         let q = DispatchQueue(label: "com.thermalforge.conn", autoreleaseFrequency: .workItem)
         let io = DispatchIO(type: .stream, fileDescriptor: fd, queue: q) { [weak self] _ in

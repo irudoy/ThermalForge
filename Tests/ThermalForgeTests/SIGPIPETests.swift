@@ -109,6 +109,106 @@ extension SocketSuites {
             #expect(raised == 0)
         }
 
+        @Test("Daemon: client sends frame and closes BEFORE accept() - no SIGPIPE via inherited SO_NOSIGPIPE")
+        func daemonSurvivesClientClosedBeforeAccept() throws {
+            let path = "/tmp/tf-sigpipe-preaccept-\(getpid()).sock"
+            let listenFD = bindListener(path)
+
+            let firstArrived = DispatchSemaphore(value: 0)
+            let releaseFirst = DispatchSemaphore(value: 0)
+            let secondHandled = DispatchSemaphore(value: 0)
+            let lock = NSLock()
+            var callCount = 0
+
+            // maxConnections: 1 holds the accept loop suspended while client #1 is active,
+            // so client #2 connects into the kernel backlog, writes a valid frame, and
+            // closes BEFORE accept() is ever called for client #2.
+            let server = ConnectionServer(listenFD: listenFD, authorizer: FakeAuthorizer.allowAll(),
+                                          maxConnections: 1,
+                                          headerDeadline: SocketTestLimits.serverDeadline,
+                                          requestDeadline: SocketTestLimits.serverDeadline) { _ in
+                lock.lock()
+                callCount += 1
+                let idx = callCount
+                lock.unlock()
+                if idx == 1 {
+                    firstArrived.signal()
+                    releaseFirst.wait()
+                } else if idx == 2 {
+                    secondHandled.signal()
+                }
+                return .versionResponse("served-\(idx)")
+            }
+            server.start()
+            defer { server.stop(); unlink(path) }
+
+            let frame = try DaemonProtocol.encodeFrame(DaemonRequest(verb: .version),
+                                                       max: DaemonProtocol.maxRequestBytes)
+
+            let raised = try countingSIGPIPE {
+                // Client #1 occupies the single slot so client #2 waits in the listen backlog.
+                let client1 = connectClient(path)
+                defer { close(client1) }
+                _ = frame.withUnsafeBytes { write(client1, $0.baseAddress, frame.count) }
+                #expect(firstArrived.wait(timeout: .now() + SocketTestLimits.wait) == .success)
+
+                // Client #2 connects, sends a full frame, and closes BEFORE accept() runs.
+                let client2 = connectClient(path)
+                _ = frame.withUnsafeBytes { write(client2, $0.baseAddress, frame.count) }
+                close(client2)
+
+                // Release client #1 so the server accepts client #2's already-closed socket,
+                // handles its frame, and writes the reply to a dead peer.
+                releaseFirst.signal()
+                #expect(secondHandled.wait(timeout: .now() + SocketTestLimits.wait) == .success)
+
+                // Follow-up client #3 proves the write to client #2 finished cleanly and
+                // the server keeps serving without SIGPIPE.
+                let resp = try DaemonClient(socketPath: path).request(DaemonRequest(verb: .version),
+                                                                      timeout: SocketTestLimits.wait)
+                #expect(resp.version == "served-3")
+            }
+            #expect(raised == 0)
+        }
+
+        @Test("Daemon: client queued and closed BEFORE start() on unprotected listenFD is dropped without SIGPIPE")
+        func daemonDropsUnprotectedPreStartSocketWithoutSIGPIPE() throws {
+            let path = "/tmp/tf-sigpipe-prestart-\(getpid()).sock"
+            let listenFD = bindListener(path)
+
+            let frame = try DaemonProtocol.encodeFrame(DaemonRequest(verb: .version),
+                                                       max: DaemonProtocol.maxRequestBytes)
+
+            // Queue and close a client BEFORE ConnectionServer.start() sets SO_NOSIGPIPE on listenFD.
+            let preStartClient = connectClient(path)
+            _ = frame.withUnsafeBytes { write(preStartClient, $0.baseAddress, frame.count) }
+            close(preStartClient)
+
+            let lock = NSLock()
+            var callCount = 0
+            let server = ConnectionServer(listenFD: listenFD, authorizer: FakeAuthorizer.allowAll(),
+                                          maxConnections: 1,
+                                          headerDeadline: SocketTestLimits.serverDeadline,
+                                          requestDeadline: SocketTestLimits.serverDeadline) { _ in
+                lock.lock()
+                callCount += 1
+                let idx = callCount
+                lock.unlock()
+                return .versionResponse("alive-\(idx)")
+            }
+            defer { server.stop(); unlink(path) }
+
+            let raised = try countingSIGPIPE {
+                server.start()
+                let resp = try DaemonClient(socketPath: path).request(DaemonRequest(verb: .version),
+                                                                      timeout: SocketTestLimits.wait)
+                #expect(resp.version == "alive-1")
+            }
+            #expect(raised == 0)
+            lock.lock(); let totalCalls = callCount; lock.unlock()
+            #expect(totalCalls == 1)
+        }
+
         @Test("Client: daemon closes before replying — request throws, no SIGPIPE")
         func clientSurvivesVanishedDaemon() throws {
             let path = "/tmp/tf-sigpipe-client-\(getpid()).sock"

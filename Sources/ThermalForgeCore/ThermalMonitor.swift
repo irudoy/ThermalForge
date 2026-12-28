@@ -761,3 +761,27 @@ public final class ThermalMonitor {
     }
 
 }
+
+/// Adaptive throttling policy for temperature-only updates to the menu bar status item.
+/// On multi-display Macs, each `NSStatusItem` title update forces AppKit to re-render
+/// replicant bitmaps and send them to `MenuBarAgent`. Small +-1-2C jitter updates at a
+/// slower cadence while larger temperature swings still appear promptly.
+public enum MenuBarTempThrottle {
+    public static let minorChangeInterval: TimeInterval = 6.0
+    public static let significantChangeInterval: TimeInterval = 2.0
+
+    public static func shouldPublishTemperatureChange(
+        from previous: Int?,
+        to next: Int?,
+        elapsed: TimeInterval,
+        useFahrenheit: Bool
+    ) -> Bool {
+        guard previous != next else { return false }
+        guard let previous, let next else { return true }
+        let significantDelta = useFahrenheit ? 5 : 3
+        let minInterval = abs(next - previous) >= significantDelta
+            ? significantChangeInterval
+            : minorChangeInterval
+        return elapsed >= minInterval
+    }
+}

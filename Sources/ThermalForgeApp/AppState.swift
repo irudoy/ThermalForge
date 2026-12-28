@@ -87,10 +87,6 @@ final class AppState: ObservableObject {
         displayedTemp: nil,
         needsDaemonUpdate: false
     )
-    /// Minimum interval between temperature-only updates to the menu bar status item.
-    /// Prevents rapid 2Hz replicant redraws in MenuBarAgent when peak CPU temp jitters
-    /// under variable load; state/badge/unit changes still apply immediately.
-    private static let menuBarTempUpdateInterval: TimeInterval = 2.0
     private var lastMenuBarTempUpdate: Date = .distantPast
     /// Whether the dropdown popover is currently visible. While closed, 500ms sensor
     /// snapshots are staged in `cachedStatus` without firing `@Published latestStatus`
@@ -264,8 +260,16 @@ final class AppState: ObservableObject {
             next.needsDaemonUpdate == currentMenuBarSnapshot.needsDaemonUpdate &&
             currentMenuBarSnapshot.displayedTemp != nil
 
-        if !force && onlyTempChanged && now.timeIntervalSince(lastMenuBarTempUpdate) < Self.menuBarTempUpdateInterval {
-            return
+        if !force && onlyTempChanged {
+            let elapsed = now.timeIntervalSince(lastMenuBarTempUpdate)
+            guard MenuBarTempThrottle.shouldPublishTemperatureChange(
+                from: currentMenuBarSnapshot.displayedTemp,
+                to: next.displayedTemp,
+                elapsed: elapsed,
+                useFahrenheit: useFahrenheit
+            ) else {
+                return
+            }
         }
 
         if next.displayedTemp != currentMenuBarSnapshot.displayedTemp {
